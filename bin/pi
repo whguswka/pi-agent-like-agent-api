@@ -32,6 +32,114 @@ if ! pi_node_ok "$NODE"; then
   # cli.js 는 require(esm) 을 써서 Node 20.15~20.18 에서 실패 -> 실제 진입점 cli-runtime.js 를 직접 실행
   CLI="${CLI%cli.js}cli-runtime.js"
 fi
-# 한 번 묻기(-p/--print): 터미널(키보드)을 입력으로 기다리지 않게 한다 (파이프로 넘긴 입력은 그대로 전달)
-for a in "$@"; do case "$a" in -p|--print) [ -t 0 ] && exec </dev/null; break ;; esac; done
+# stdin 처리 공통 함수
+_pip_has_print_token() {
+	for a in "$@"; do
+		case "$a" in
+			-p|--print) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+_pip_parse_args() {
+	local _chunk _res _rc _print _mode
+	_chunk=""
+	# Node 22.19 미만(pi_node_ok 실패)이면 ESM import 를 시도하지 않는다.
+	if pi_node_ok "$NODE"; then
+		_chunk="$(grep -l 'function parseArgs' "$PI_HOME/runtime/dist/bundle/chunks/chunk-"*".js" 2>/dev/null | head -1)" || _chunk=""
+	fi
+	if [ -z "$_chunk" ]; then
+		[ -n "$PI_DEBUG" ] && echo "[pi] parseArgs 를 찾지 못해 stdin 판정을 생략합니다" >&2
+		return 1
+	fi
+	_res="$({ timeout 5 "$NODE" --input-type=module -e 'import { pathToFileURL } from "url"; const file = process.argv[1]; const args = process.argv.slice(2); try { const m = await import(pathToFileURL(file).href); const r = m.parseArgs(args); console.log(`${r.mode||""}\t${r.print?1:0}`); } catch(e) { console.error(e.message||e); process.exit(1); }' -- "$_chunk" "$@" ; } </dev/null 2>/dev/null)"
+	_rc=$?
+	if [ "$_rc" -eq 0 ]; then
+		_print="$(printf '%s\n' "$_res" | cut -f2)"
+		case "$_print" in
+			0|1)
+				_mode="$(printf '%s\n' "$_res" | cut -f1)"
+				printf '%s\t%s\n' "$_mode" "$_print"
+				return 0
+				;;
+			*)
+				[ -n "$PI_DEBUG" ] && echo "[pi] 원본 parseArgs 파싱 실패로 stdin 판정을 생략합니다 (rc=$_rc, out=${_res:-empty})" >&2
+				return 1
+				;;
+		esac
+	else
+		[ -n "$PI_DEBUG" ] && echo "[pi] 원본 parseArgs 파싱 실패로 stdin 판정을 생략합니다 (rc=$_rc, out=${_res:-empty})" >&2
+		return 1
+	fi
+}
+
+# stdin 처리:
+# - stdin 이 터미널이 아니거나, 인자에 -p/--print 토큰이 하나라도 있을 때만
+#   parseArgs 를 불러 실제 mode 와 print 를 확인한다.
+#   (터미널이고 그 토큰이 없으면 node 를 더 띄우지 않고 시작 시간을 보호한다.)
+# - stdin 이 터미널이면:
+#     * parseArgs 성공 시 print 가 참일 때만 exec </dev/null.
+#     * parseArgs 실패 시에는 예전 동작(토큰이 있으면 exec </dev/null)을 유지한다.
+# - stdin 이 터미널이 아니면:
+#     * mode 가 rpc 면 stdin 을 프로토콜로 직접 쓰므로 건드리지 않는다.
+#     * 그 외 모드에서 stdin 이 열린 채 비어 있으면(FIFO/pipe) 모델 부르기 전에 멈추므로,
+#       PI_STDIN_WAIT 동안 비소비 검사(read -t 0)로 입력을 기다리고 없으면 /dev/null 로 교체한다.
+#   바이트는 소비하지 않는다. 정규 파일이나 /dev/null 리다이렉트는 건드리지 않는다.
+# - parseArgs 모듈을 찾지 못하거나 import/실행이 실패하면, 잘못된 가정으로 stdin 을 막는 것보다
+#   안전하게 원래 stdin 을 그대로 원본 pi 에 넘긴다.
+
+_pip_has_p=0
+if _pip_has_print_token "$@"; then _pip_has_p=1; fi
+
+if [ -t 0 ]; then
+	if [ "$_pip_has_p" = 1 ]; then
+		_pip_parse_res="$(_pip_parse_args "$@" 2>/dev/null)" || _pip_parse_res=""
+		if [ -n "$_pip_parse_res" ]; then
+			_pip_parse_print="$(printf '%s\n' "$_pip_parse_res" | cut -f2)"
+			if [ "$_pip_parse_print" = 1 ]; then
+				exec </dev/null
+			fi
+		else
+			# parseArgs 실패: 예전 동작(토큰이 있으면 /dev/null) 유지
+			exec </dev/null
+		fi
+	fi
+else
+	_pip_mode=""
+	_pip_parse_ok=0
+	_pip_parse_res="$(_pip_parse_args "$@" 2>/dev/null)" || _pip_parse_res=""
+	if [ -n "$_pip_parse_res" ]; then
+		_pip_mode="$(printf '%s\n' "$_pip_parse_res" | cut -f1)"
+		_pip_parse_ok=1
+	fi
+
+	if [ "$_pip_parse_ok" = 0 ]; then
+		# 안전한 기본값: stdin 처리 없이 원본 pi 로 넘긴다
+		:
+	elif [ "$_pip_mode" != "rpc" ]; then
+		# 정규 파일이나 /dev/null 은 바로 통과
+		if [ ! -f /dev/stdin ] && [ "$(readlink -f /dev/stdin 2>/dev/null)" != "/dev/null" ]; then
+			# PI_STDIN_WAIT: 0.1초 단위 횟수. 기본 2초 -> 20. 잘못된 값은 기본 20.
+			_pip_wait=20
+			if [ -n "${PI_STDIN_WAIT:-}" ]; then
+				if [[ "$PI_STDIN_WAIT" =~ ^[0-9]+(\.[0-9]*)?$ ]]; then
+					_pip_wait=$(awk 'BEGIN{printf "%d", ('"$PI_STDIN_WAIT"'*10)+0.5}')
+				fi
+			fi
+			_pip_count=0
+			_pip_has=0
+			while :; do
+				if IFS= read -t 0 -r -n0 <&0; then _pip_has=1; break; fi
+				if [ "$_pip_count" -ge "$_pip_wait" ]; then break; fi
+				sleep 0.1
+				_pip_count=$((_pip_count+1))
+			done
+			if [ "$_pip_has" = 0 ]; then
+				echo "[pi] 입력(stdin)이 열린 채 비어 있어 무시합니다. 파이프 입력을 쓰려면 데이터를 먼저 보내거나 PI_STDIN_WAIT 를 늘리세요." >&2
+				exec </dev/null
+			fi
+		fi
+	fi
+fi
 exec "$NODE" "${ARGS[@]}" "$CLI" "$@"

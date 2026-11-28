@@ -53,7 +53,7 @@ import { base, parseShell, strip, writtenPaths } from "./lib/shell.ts";
 // ---------------------------------------------------------------------------
 
 /** 키트가 설치하는 확장 (install.sh·update.sh 의 KIT_EXT 와 같게. tests/test_hooks.mjs 가 확인). 이 밖의 파일이 '내 훅' */
-export const KIT_EXT = ["copilot-session.ts", "jupyter.ts", "guard.ts", "notify.ts", "kit.ts", "undo.ts", "modes.ts", "memory.ts", "files.ts", "wiki.ts", "hooks.ts", "rules.ts"];
+export const KIT_EXT = ["copilot-session.ts", "jupyter.ts", "guard.ts", "notify.ts", "kit.ts", "undo.ts", "modes.ts", "memory.ts", "files.ts", "wiki.ts", "hooks.ts", "rules.ts", "herdr-blocked.ts", "print-exit.ts"];
 
 const agentDir = () => process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const userConfigFile = () => process.env.PI_COPILOT_USER_CONFIG || join(agentDir(), "bridge.json");

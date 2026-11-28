@@ -116,6 +116,8 @@ pi -p "이 폴더의 파이썬 파일 목록과 역할을 알려줘"     # 한 �
 ```
 - pi 는 **시작한 폴더**를 작업 폴더로 씁니다. 파일 작업, 지침(AGENTS.md), 세션 기록이 모두 이 폴더 기준입니다.
 - 종료: `/quit`(또는 `/exit`), `Ctrl+C` 두 번, 또는 입력창이 비었을 때 `Ctrl+D`.
+- 스크립트·다른 에이전트가 `pi -p` 를 부를 때: 입력(stdin)이 터미널이 아니면 pi 는 그 내용을 지시에 붙이려고 끝까지 읽습니다. 열린 채 비어 있는 파이프면 2초(`PI_STDIN_WAIT`, 초 단위·소수 가능) 기다린 뒤 무시하고 시작합니다. 이 대기는 Node 22.19 이상에서만 동작합니다(pi 원본 인자 해석기를 불러 판정하기 때문 — 그보다 낮은 Node 에서는 예전처럼 멈출 수 있음). 2초보다 늦게 오는 입력은 무시되니, 넘길 입력이 없으면 `</dev/null` 을 붙이세요. 모델 오류(503·429 등)로 끝나면 종료 코드가 1 입니다(`--mode json` 도).
+- herdr pane 안에서 pi 가 확인·선택 창(위험 명령 확인 등)을 띄우면 herdr 에 blocked(답 기다림)로 보입니다 (키트 확장 `herdr-blocked.ts`).
 - 요청 하나가 30초 넘게 걸리면 끝날 때 터미널 벨과 알림으로 알려 줍니다 (시간은 [8장](#8-설정)의 `notify_after_seconds`).
 - code-server·VS Code 터미널에서는 대화 기록을 pi 화면 안에서 스크롤하는 fullscreen 화면으로 켭니다 (마우스 휠·`PageUp`/`PageDown`, code-server(노트북)는 Shift+끌기 후 Ctrl+C 로 복사). 예전 화면으로 쓰려면 `pi --tui-mode regular`.
 
@@ -854,7 +856,7 @@ condition: "(?i)\\b(drop|truncate)\\s+table\\b"
 | `install.sh`, `update.sh`, `check-node.sh`, `VERSION` | 설치, 새 버전으로 바꾸기, Node 진단 스크립트, 버전 번호 |
 | `profiles/` | 설정 템플릿과 기본 지침(`jupyter`: Kubeflow 노트북용), 확장(`common`: 위험 명령 확인, 작업 모드 `/plan`·`/mode`, 되돌리기 `/undo`, 기억하기 `/remember`·작업 기록 `/recall`, `@파일`, 작업 끝 알림, `/kit`·`/doctor`, 문서 찾기 `/docs`, 사용자에게 묻기 `ask_user`, LLM 위키 `/wiki`, 문서 규칙·완료 점검·문법 확인·훅 `/hooks`, 팀 규칙 `/rules`) |
 | `prompts/`, `skills/` | 기본 명령 5개, 기본 스킬 9개 (설치할 때 `~/.pi/agent` 에 복사) |
-| `tests/` | 단위 테스트 (`node tests/test_guard.mjs`, `node tests/test_modes.mjs`, `node tests/test_planauto.mjs`, `node tests/test_memory.mjs`, `node tests/test_files.mjs`, `node tests/test_merge_config.mjs`, `node tests/test_wiki.mjs`, `node tests/test_kitenv.mjs`, `node tests/test_watch.mjs`, `node tests/test_docs.mjs`, `node tests/test_changelog_notes.mjs`, `node tests/test_hooks.mjs`) |
+| `tests/` | 단위 테스트 (`node tests/test_guard.mjs`, `node tests/test_modes.mjs`, `node tests/test_planauto.mjs`, `node tests/test_memory.mjs`, `node tests/test_files.mjs`, `node tests/test_merge_config.mjs`, `node tests/test_wiki.mjs`, `node tests/test_kitenv.mjs`, `node tests/test_watch.mjs`, `node tests/test_docs.mjs`, `node tests/test_changelog_notes.mjs`, `node tests/test_hooks.mjs`, `node tests/test_herdr_blocked.mjs`, `node tests/test_print_exit.mjs`, `node tests/test_print_exit_e2e.mjs`, `node tests/test_stdin_pipe.mjs`) |
 | `CHANGELOG.md` | 버전마다 바뀐 점과 바꾼 뒤 할 일 |
 | `docs/` | [한 장 요약](docs/빠른시작.md), [API 연결](docs/API-연결.md), [수동 작업 절차](docs/수동-작업-절차.md), [설치 세부](docs/설치.md), [반입 검토 자료](docs/반입-검토-요청서.md), [runtime 파일 해시 목록](docs/runtime-SHA256SUMS.txt) |
 
