@@ -1588,7 +1588,8 @@ export default function (pi: ExtensionAPI) {
 	const applyTools = (on: boolean) => {
 		try {
 			const cur: string[] = pi.getActiveTools();
-			const next = on ? [...new Set([...cur, ...WIKI_TOOLS])] : cur.filter((t) => !WIKI_TOOLS.includes(t));
+			const tools = process.env.PI_SUBAGENT === "1" ? WIKI_TOOLS.filter((t) => t !== "wiki_write") : WIKI_TOOLS;
+			const next = on ? [...new Set([...cur, ...tools])] : cur.filter((t) => !WIKI_TOOLS.includes(t));
 			if (next.length !== cur.length) pi.setActiveTools(next);
 		} catch {}
 	};
@@ -1851,6 +1852,9 @@ export default function (pi: ExtensionAPI) {
 			title: Type.Optional(Type.String({ description: "기록에 남길 제목" })),
 		}),
 		async execute(_id: string, params: any, _signal?: unknown, _onUpdate?: unknown, ctx?: any) {
+			if (process.env.PI_SUBAGENT === "1") {
+				throw new Error("서브 에이전트는 위키를 직접 쓸 수 없습니다. 위키에 남길 내용은 결과에 적어 주 세션에 돌려주세요."); // pi 0.87.1 은 던진 오류만 오류 결과로 침
+			}
 			const { root, name, cfg } = await need();
 			const op = String(params.op || "note");
 			const sp = splitLessons(String(params.text || ""));
@@ -2064,6 +2068,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event: unknown, ctx: any) => {
+		if (process.env.PI_SUBAGENT === "1") return;
 		uiCtx = ctx;
 		batch = null; // 새 세션에서는 폴더째 반영을 이어 가지 않음 (같은 명령으로 남은 것부터)
 		seenBy.clear();
@@ -2110,6 +2115,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("before_agent_start", async (event: any) => {
+		if (process.env.PI_SUBAGENT === "1") return;
 		const { cfg, name, root } = await refresh();
 		applyTools(!!root);
 		if (!root) return;

@@ -39,6 +39,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isPlanDoc, projectRel } from "./lib/paths.ts";
 import { NB_PY, nbUpload, notebookHome, notebookMode, onNotebook, readTarget, removeTarget, runHere, writeTarget, SESSION, shq, shown, target, transformInput, userAsk, workDir, type WorkDir } from "./lib/relay.ts";
 import { base, parseShell, strip } from "./lib/shell.ts";
+import { detourReminderEnabled, DetourTracker } from "./lib/detour.ts";
+export { detourReminderEnabled, isToolResultError, extractFirstErrorLine, extractFirstRequestLine, getStepInfo, formatDetourReminder, DetourTracker } from "./lib/detour.ts";
 
 export type Mode = "plan" | "ask" | "auto";
 const NAMES: Record<string, Mode> = { plan: "plan", 계획: "plan", ask: "ask", 확인: "ask", auto: "auto", 자동: "auto" };
@@ -661,8 +663,8 @@ const userConfig = (): any => {
 	}
 };
 /** 계획을 승인하면 진행할 모델 {provider, id}: 내 설정 파일의 "plan_execute_model" (모델 id 나 provider/id. "same" 이면 바꾸지 않음),
- *  없으면 pi 의 기본 모델 (settings.json 의 defaultProvider·defaultModel). 2026-10: 고급 모델(GPT-6.1 Sol·Opus 5.5 등)은 사용량이 적어
- *  계획에만 쓰고, 진행은 기본 모델(GPT-5.6 Sol 깊이 생각하기)로. explicit: provider/id 로 적음 (그때만 다른 제공자로도 바꿈) */
+ *  없으면 pi 의 기본 모델 (settings.json 의 defaultProvider·defaultModel). 고급 모델(GPT-6.2 Sol·Opus 5.5 등)은 사용량이 적어
+ *  계획에만 쓰고, 진행은 기본 모델(GPT-6)로. explicit: provider/id 로 적음 (그때만 다른 제공자로도 바꿈) */
 export function executeModel(cfg: any = userConfig(), settings: any = piSettings()): { provider: string; id: string; explicit: boolean } | null {
 	const v = String(cfg.plan_execute_model ?? "").trim();
 	if (v === "same") return null;
@@ -1541,6 +1543,7 @@ export function loadBoard(): Board {
 }
 /** 작업판 파일 셋 (상태 board.json, 브라우저가 다시 읽는 board.data.js, 여는 board.html). 여는 파일의 경로를 돌려준다 */
 export function saveBoard(b: Board, now = Date.now()): string {
+	if (process.env.PI_SUBAGENT === "1") return "";
 	pruneBoard(b);
 	b.updated = now;
 	mkdirSync(todoDir(), { recursive: true });
@@ -1592,6 +1595,7 @@ export async function loadBoardHere(wd: WorkDir = workDir()): Promise<Board> {
 }
 /** 원격 파일 셋: 내용을 노트북의 임시 파일로 올린 뒤 명령 한 번으로 임시 파일+rename. 탭이 끊기면 PC 작업판으로 바꾸지 않고 오류를 올린다. */
 export async function saveBoardHere(b: Board, now = Date.now(), wd: WorkDir = workDir()): Promise<string> {
+	if (process.env.PI_SUBAGENT === "1") return "";
 	if (!wd.remote) return saveBoard(b, now);
 	pruneBoard(b);
 	b.updated = now;
@@ -2042,6 +2046,7 @@ export default function (pi: ExtensionAPI) {
 	let curSince = 0; // 지금 작업이 된 때 (그 뒤 사용자가 새 요청을 보내기 전에 다시 쓴 목록은 새 작업이 아니라 같은 작업을 바꿔 씀)
 	let lastInputAt = 0; // 사용자가 마지막으로 요청을 보낸 때
 	let lastReq = ""; // 사용자가 마지막으로 보낸 요청의 첫 줄 (작업 이름)
+	const detourTracker = new DetourTracker(); // 곁길 알림 (lib/detour.ts)
 	let askedTodoConfirm = false; // 이번 요청에서 새 작업 등록을 물었음
 	let todoConfirmSkip = false; // 이번 요청에서 '등록하지 않음'·'바꾸지 않음'을 고름 (todo 는 같은 글만 돌려주고 목록 재촉을 끔)
 	let todoSkipText = TODO_CONFIRM_SKIPPED; // 그때 todo 가 돌려줄 글 (고른 창에 맞춰)
@@ -2064,13 +2069,14 @@ export default function (pi: ExtensionAPI) {
 	let gateIntro = ""; // 같은 확장 인스턴스에서 같은 관문 안내를 요청마다 되풀이하지 않음
 	let gateNotice = ""; // 요청 끝의 리뷰 대기 알림은 관문 상태마다 한 번
 	const sameEditByPath = new Map<string, number>(); // 사용자 요청마다 같은 글 edit 를 경로별로 센다
-	const todoEnforce = () => userConfig().todo_enforce !== false;
-	const todoConfirm = () => userConfig().todo_confirm !== false;
+	const todoEnforce = () => process.env.PI_SUBAGENT !== "1" && userConfig().todo_enforce !== false;
+	const todoConfirm = () => process.env.PI_SUBAGENT !== "1" && userConfig().todo_confirm !== false;
 	const reviewGateEnabled = () => userConfig().review_gate === true;
 	/** 이 pi 가 그 관문을 건 쪽인지: 막기·[리뷰 통과] 안내·요청 끝 알림은 그 pi 에서만 (리뷰하는 다른 pi 는 같은 작업판을 봐도 막지 않음) */
 	const gateMine = (t: Task | null | undefined) => !!t?.gate && (t.gate.holder ? t.gate.holder === kitKind() : reviewGateEnabled() || !!t.range);
 	const listUpdated = () => {
 		[sinceTodo, workSince, gateTries, gateOff, listTouched] = [0, 0, 0, false, true];
+		detourTracker.reset();
 	};
 	/** 파일을 바꾸거나 실행하는 도구인지 (읽기만 하는 명령은 아님) */
 	const changesThings = (tool: string, input: any) => tool === "write" || tool === "edit" || (tool === "bash" && !!readOnlyProblem(String(input?.command || "")));
@@ -2270,6 +2276,10 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", async (_event: unknown, ctx: any) => {
+		if (process.env.PI_SUBAGENT === "1") {
+			setMode(ctx, "auto");
+			return;
+		}
 		if (!(globalThis as any).__piModeStarted) {
 			(globalThis as any).__piModeStarted = true;
 			const want = NAMES[String(userConfig().default_mode || "").trim().toLowerCase()];
@@ -2318,6 +2328,7 @@ export default function (pi: ExtensionAPI) {
 			sameEditByPath.clear();
 			askedTodoConfirm = false;
 			todoConfirmSkip = false;
+			detourTracker.reset();
 		}
 		const t = cur();
 		if (event.source !== "extension" && text.trim() && t?.source === "plan" && t.gate && t.gate.state !== "wait" && gateMine(t)) {
@@ -2485,6 +2496,17 @@ export default function (pi: ExtensionAPI) {
 		const t = compactWanted();
 		afterCompact = false;
 		if (t) return { content: [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: compactNote(t) }] };
+	});
+
+	// 작은 모델 방어: 곁길 알림 (도구 오류 뒤 todo 없이 도구를 계속 쓸 때 6·12·20번째 결과 끝에 안내)
+	pi.on("tool_result", async (event: any) => {
+		try {
+			if (!detourReminderEnabled(userConfig())) return;
+			const reminder = detourTracker.onToolResult(event, cur(), lastReq);
+			if (!reminder) return;
+			const content = Array.isArray(event.content) ? [...event.content, { type: "text", text: reminder }] : [{ type: "text", text: reminder }];
+			return { content };
+		} catch {}
 	});
 
 	// 요청이 끝났는데 지금 작업이 다 끝나지 않았으면 그 시각을 적음 (브라우저가 '진행 중' 으로 시간을 계속 세지 않게). 다음 요청이 시작되면 지움
@@ -2676,6 +2698,7 @@ export default function (pi: ExtensionAPI) {
 				x.stopped = null;
 			});
 		sinceTodo = 0;
+		detourTracker.reset();
 		lastText = "";
 		fresh = null; // '새 대화로 진행' 을 고른 뒤 /plan --new 대신 다른 요청을 보냄: 없던 일로
 		if (review?.phase === "done") review = null;

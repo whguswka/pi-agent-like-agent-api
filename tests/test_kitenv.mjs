@@ -19,10 +19,24 @@ const kitMod = await jiti.import("../profiles/common/agent-template/extensions/k
 const {
 	parseEnv, putEnv, DONE_GUIDE, CODE_FILE_GUIDE, READ_DOCS_GUIDE, WAIT_GUIDE, CAUSE_GUIDE, RERUN_GUIDE, REFUSE_GUIDE,
 	KIT_GUIDES, addKitGuides, ROLE_GUIDES, getRole, roleGuide, promptSections, contextReport, diagnoseToolCalling, summarizeToolUsage,
-	smallModel, extractToolCalls, stripThinking, recoverAssistantMessage, isTaskRequest, isVerbalAnswer, shouldBounceTextOnly, isBridge,
+	smallModel, repeatReminderEnabled, extractToolCalls, stripThinking, recoverAssistantMessage, isTaskRequest, isVerbalAnswer, shouldBounceTextOnly, isBridge,
 	checkVersionChange, doctorVersionSummary, doctorCompactThinkingSummary, getLoadedVersion,
-	isFullscreenTui, shouldNotifyCopyHint, notifyCopyHint, COPY_HINT_MESSAGE
+	isFullscreenTui, shouldNotifyCopyHint, notifyCopyHint, COPY_HINT_MESSAGE,
 } = kitMod;
+const pruneMod = await jiti.import("../profiles/common/agent-template/extensions/lib/prune.ts");
+const {
+	doctorPruneSummary, estimateContextTokens, findRecentToolResultIds, findThisTurnToolResultIds, getPruneAt,
+	isUnderPressure, maybePruneToolResultsForContext, pruneMessageContent, pruneText, pruneToolResults, pruneToolResultsEnabled,
+	resetPruneState, textCharsOf,
+} = pruneMod;
+const detourMod = await jiti.import("../profiles/common/agent-template/extensions/lib/detour.ts");
+const {
+	detourReminderEnabled, isToolResultError, extractFirstErrorLine, extractFirstRequestLine,
+	getStepInfo, formatDetourReminder, DetourTracker,
+} = detourMod;
+const modesMod = await jiti.import("../profiles/common/agent-template/extensions/modes.ts");
+const modesDefault = modesMod.default;
+const getPruneStateCount = () => pruneMod.getPruneState().totalPruned;
 const kitDefault = kitMod.default;
 let fails = 0;
 const check = (name, cond, detail = "") => {
@@ -301,6 +315,445 @@ try {
 		if (origKit !== undefined) process.env.PI_API_KIT = origKit; else delete process.env.PI_API_KIT;
 		if (origNb !== undefined) process.env.NB_PREFIX = origNb; else delete process.env.NB_PREFIX;
 	}
+}
+
+// 0-1) 같은 도구·같은 인자 반복 알림
+{
+	function createMockPi() {
+		const handlers = {};
+		return {
+			on(event, fn) { (handlers[event] ||= []).push(fn); },
+			registerCommand() {},
+			registerTool() {},
+			getActiveTools() { return []; },
+			getAllTools() { return []; },
+			async emit(event, ev, ctx) {
+				let r;
+				const currentEv = { ...ev, content: Array.isArray(ev?.content) ? [...ev.content] : ev?.content };
+				for (const f of handlers[event] || []) {
+					const x = await f(currentEv, ctx);
+					if (x !== undefined) {
+						r = x;
+						if (x?.content !== undefined) currentEv.content = x.content;
+					}
+				}
+				return r !== undefined && r?.content !== undefined ? { ...r, content: currentEv.content } : r;
+			},
+		};
+	}
+	async function tool(pi, name, input, n) {
+		return await pi.emit("tool_result", { toolName: name, input, toolCallId: `r${n}`, content: [{ type: "text", text: "ok" }], isError: false }, {});
+	}
+	const origApi = process.env.PI_API_KIT;
+	process.env.PI_API_KIT = "1";
+	writeFileSync(join(testAgentDir, "models.json"), JSON.stringify({ providers: { vllm: { baseUrl: "http://localhost:8000/v1" } } }));
+
+	check("repeatReminderEnabled: repeat_reminder true 면 항상 켬", repeatReminderEnabled({ repeat_reminder: true, model_profile: "off" }) === true);
+	check("repeatReminderEnabled: repeat_reminder false 면 항상 끔", repeatReminderEnabled({ repeat_reminder: false, model_profile: "small" }) === false);
+	check("repeatReminderEnabled: 설정 없으면 smallModel() 을 따름", repeatReminderEnabled({ model_profile: "small" }) === true && repeatReminderEnabled({ model_profile: "off" }) === false);
+
+	check("detourReminderEnabled: detour_reminder true 면 항상 켬", detourReminderEnabled({ detour_reminder: true, model_profile: "off" }) === true);
+	check("detourReminderEnabled: detour_reminder false 면 항상 끔", detourReminderEnabled({ detour_reminder: false, model_profile: "small" }) === false);
+	check("detourReminderEnabled: 설정 없으면 smallModel() 을 따름", detourReminderEnabled({ model_profile: "small" }) === true && detourReminderEnabled({ model_profile: "off" }) === false);
+
+	const piOn = createMockPi();
+	kitDefault(piOn);
+	await piOn.emit("agent_start", {}, {});
+	await tool(piOn, "read", { path: "x.txt" }, 1);
+	await tool(piOn, "read", { path: "x.txt" }, 2);
+	let r = await tool(piOn, "read", { path: "x.txt" }, 3);
+	check("반복 알림: 3회째 짧은 안내", r?.content?.[1]?.text?.includes("같은 도구를 같은 인자로 다시 불렀습니다"));
+	await tool(piOn, "read", { path: "x.txt" }, 4);
+	r = await tool(piOn, "read", { path: "x.txt" }, 5);
+	check("반복 알림: 5회째 자세한 안내", r?.content?.[1]?.text?.includes("read") && r?.content?.[1]?.text?.includes("연속"));
+	await tool(piOn, "bash", { command: "ls" }, 6);
+	r = await tool(piOn, "read", { path: "x.txt" }, 7);
+	check("반복 알림: 사이에 다른 도구가 끼면 초기화", !r?.content?.[1]);
+
+	await piOn.emit("agent_start", {}, {});
+	await tool(piOn, "read", { b: 2, a: 1 }, 8);
+	await tool(piOn, "read", { a: 1, b: 2 }, 9);
+	r = await tool(piOn, "read", { a: 1, b: 2 }, 10);
+	check("반복 알림: 키 순서만 다른 인자는 같음", r?.content?.[1]?.text?.includes("같은 도구"));
+
+	await piOn.emit("agent_start", {}, {});
+	for (let i = 1; i <= 7; i++) await tool(piOn, "write", { path: "y.txt", content: "c" }, i);
+	r = await tool(piOn, "write", { path: "y.txt", content: "c" }, 8);
+	check("반복 알림: 8회째 자세한 안내", r?.content?.[1]?.text?.includes("write") && r?.content?.[1]?.text?.includes("8회"));
+
+	writeFileSync(join(testAgentDir, "bridge.json"), JSON.stringify({ model_profile: "off" }));
+	const piOff = createMockPi();
+	kitDefault(piOff);
+	await piOff.emit("agent_start", {}, {});
+	await tool(piOff, "read", { path: "x.txt" }, 1);
+	await tool(piOff, "read", { path: "x.txt" }, 2);
+	r = await tool(piOff, "read", { path: "x.txt" }, 3);
+	check("반복 알림: model_profile off 면 안 붙음", !r?.content?.[1]);
+
+	writeFileSync(join(testAgentDir, "bridge.json"), JSON.stringify({ model_profile: "off", repeat_reminder: true }));
+	const piForce = createMockPi();
+	kitDefault(piForce);
+	await piForce.emit("agent_start", {}, {});
+	await tool(piForce, "read", { path: "x.txt" }, 1);
+	await tool(piForce, "read", { path: "x.txt" }, 2);
+	r = await tool(piForce, "read", { path: "x.txt" }, 3);
+	check("반복 알림: repeat_reminder true 면 smallModel 꺼져도 켜짐", r?.content?.[1]?.text?.includes("같은 도구"));
+
+	writeFileSync(join(testAgentDir, "bridge.json"), JSON.stringify({ model_profile: "small", repeat_reminder: false }));
+	const piForceOff = createMockPi();
+	kitDefault(piForceOff);
+	await piForceOff.emit("agent_start", {}, {});
+	await tool(piForceOff, "read", { path: "x.txt" }, 1);
+	await tool(piForceOff, "read", { path: "x.txt" }, 2);
+	r = await tool(piForceOff, "read", { path: "x.txt" }, 3);
+	check("반복 알림: repeat_reminder false 면 꺼짐", !r?.content?.[1]);
+
+	// 0-1b) 곁길 알림 (detour reminder) 시험 (a)~(f)
+	{
+		writeFileSync(join(testAgentDir, "bridge.json"), JSON.stringify({ model_profile: "small" }));
+
+		const piDetour = createMockPi();
+		kitDefault(piDetour);
+		modesDefault(piDetour);
+
+		const fakeCtx = {
+			hasUI: true,
+			ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {} },
+			model: { provider: "vllm", id: "Qwen/Qwen3.8-27B" },
+		};
+
+		// (c) 오류 없는 도구만 계속 쓰면 시작하지 않음
+		await piDetour.emit("agent_start", {}, fakeCtx);
+		let sawDetourInNormal = false;
+		for (let i = 1; i <= 25; i++) {
+			const res = await piDetour.emit("tool_result", {
+				toolName: "read",
+				input: { path: `f${i}.txt` },
+				toolCallId: `c${i}`,
+				content: [{ type: "text", text: "정상 결과" }],
+				isError: false,
+			}, fakeCtx);
+			if (res?.content?.some((c) => c.text?.includes("[곁길 알림]"))) sawDetourInNormal = true;
+		}
+		check("곁길 알림 (c): 오류 없는 도구만 계속 쓰면 시작하지 않음", !sawDetourInNormal);
+
+		// (a) & (d): 오류 발생 후 6·12·20번째에만 알림 붙음, 내용에 단계·원래 요청·오류 첫 줄 들어감
+		const mockTask = {
+			request: "데이터 파이프라인 구축 작업",
+			items: [
+				{ level: 0, text: "요구사항 수집", status: "done" },
+				{ level: 0, text: "스키마 설계", status: "done" },
+				{ level: 0, text: "결과 저장", status: "doing" },
+				{ level: 0, text: "파이프라인 배포", status: "todo" },
+				{ level: 0, text: "모니터링 연동", status: "todo" },
+				{ level: 0, text: "최종 검증", status: "todo" },
+			],
+		};
+
+		const tracker = new DetourTracker();
+		const errEv = {
+			toolName: "bash",
+			input: { command: "python pipe.py" },
+			toolCallId: "e1",
+			content: [{ type: "text", text: "Traceback (most recent call last):\n  File pipe.py, line 10\nZeroDivisionError: division by zero" }],
+			isError: true,
+		};
+
+		// 곁길 시작: 오류 발생 순간에는 시작점만 기록, 알림 없음 (count 0)
+		const startRes = tracker.onToolResult(errEv, mockTask, "데이터 파이프라인 구축 작업");
+		check("곁길 알림: 오류 발생 순간에는 시작만 하고 알림 붙이지 않음 (count 0)", startRes === null && tracker.active && tracker.count === 0);
+
+		// 1~5번째: 알림 없음
+		const seenReminders = [];
+		for (let i = 1; i <= 5; i++) {
+			const res = tracker.onToolResult({ toolName: "read", input: { path: `x${i}.py` }, content: [{ type: "text", text: "ok" }], isError: false }, mockTask, "데이터 파이프라인 구축 작업");
+			if (res) seenReminders.push({ i, res });
+		}
+		check("곁길 알림 (a): 1~5번째 도구 호출에는 알림 없음", seenReminders.length === 0 && tracker.count === 5);
+
+		// 6번째: 알림 붙음!
+		const r6 = tracker.onToolResult({ toolName: "write", input: { path: "fix.py" }, content: [{ type: "text", text: "written" }], isError: false }, mockTask, "데이터 파이프라인 구축 작업");
+		check("곁길 알림 (a) & (d): 6번째에 알림 붙고 지금 단계·원래 요청·오류 첫 줄 들어감",
+			r6 && r6.includes("[곁길 알림]")
+			&& r6.includes("'3/6 단계: 결과 저장'")
+			&& r6.includes("ZeroDivisionError: division by zero")
+			&& r6.includes('원래 요청: "데이터 파이프라인 구축 작업"')
+			&& r6.includes("3단계로 돌아가세요"), r6);
+
+		// 7~11번째: 알림 없음
+		const seen7to11 = [];
+		for (let i = 7; i <= 11; i++) {
+			const res = tracker.onToolResult({ toolName: "read", input: { path: `x${i}.py` }, content: [{ type: "text", text: "ok" }], isError: false }, mockTask, "데이터 파이프라인 구축 작업");
+			if (res) seen7to11.push({ i, res });
+		}
+		check("곁길 알림 (a): 7~11번째 도구 호출에는 알림 없음", seen7to11.length === 0 && tracker.count === 11);
+
+		// 12번째: 알림 붙음!
+		const r12 = tracker.onToolResult({ toolName: "bash", input: { command: "test.sh" }, content: [{ type: "text", text: "done" }], isError: false }, mockTask, "데이터 파이프라인 구축 작업");
+		check("곁길 알림 (a): 12번째에 더 분명한 알림 붙음 (todo 로 목록 전체를 다시 보내 정하라고)",
+			r12 && r12.includes("[곁길 알림]")
+			&& r12.includes("도구를 12번 썼습니다")
+			&& r12.includes("todo 로 목록 전체를 다시 보내")
+			&& r12.includes("'3/6 단계: 결과 저장'"), r12);
+
+		// 13~19번째: 알림 없음
+		const seen13to19 = [];
+		for (let i = 13; i <= 19; i++) {
+			const res = tracker.onToolResult({ toolName: "read", input: { path: `x${i}.py` }, content: [{ type: "text", text: "ok" }], isError: false }, mockTask, "데이터 파이프라인 구축 작업");
+			if (res) seen13to19.push({ i, res });
+		}
+		check("곁길 알림 (a): 13~19번째 도구 호출에는 알림 없음", seen13to19.length === 0 && tracker.count === 19);
+
+		// 20번째: 알림 붙음!
+		const r20 = tracker.onToolResult({ toolName: "bash", input: { command: "check.sh" }, content: [{ type: "text", text: "done" }], isError: false }, mockTask, "데이터 파이프라인 구축 작업");
+		check("곁길 알림 (a): 20번째에 알림 붙음",
+			r20 && r20.includes("[곁길 알림]")
+			&& r20.includes("도구를 20번 썼습니다")
+			&& r20.includes("todo 로 목록 전체를 다시 보내"), r20);
+
+		// 21번째: 알림 없음
+		const r21 = tracker.onToolResult({ toolName: "bash", input: { command: "check.sh" }, content: [{ type: "text", text: "done" }], isError: false }, mockTask, "데이터 파이프라인 구축 작업");
+		check("곁길 알림 (a): 21번째에는 알림 없음", r21 === null && tracker.count === 21);
+
+		// (d) 할 일 목록이 없을 때 시험 (목록 없을 때는 단계 부분 빼고 요청만)
+		const noTaskTracker = new DetourTracker();
+		noTaskTracker.onToolResult(errEv, null, "단순 조회 요청");
+		for (let i = 1; i <= 5; i++) noTaskTracker.onToolResult({ toolName: "read" }, null, "단순 조회 요청");
+		const r6_noTask = noTaskTracker.onToolResult({ toolName: "read" }, null, "단순 조회 요청");
+		check("곁길 알림 (d): 목록 없을 때는 단계 부분은 빼고 원래 요청만",
+			r6_noTask && r6_noTask.includes("[곁길 알림]")
+			&& !r6_noTask.includes("단계:")
+			&& !r6_noTask.includes("단계로 돌아가세요")
+			&& r6_noTask.includes('원래 요청: "단순 조회 요청"')
+			&& r6_noTask.includes("ZeroDivisionError: division by zero"), r6_noTask);
+
+		// (b) todo 호출로 끝남·새 요청으로 끝남
+		const bTracker = new DetourTracker();
+		bTracker.onToolResult(errEv, mockTask, "요청");
+		bTracker.onToolResult({ toolName: "read" }, mockTask, "요청");
+		bTracker.onToolResult({ toolName: "read" }, mockTask, "요청");
+		check("곁길 알림 (b): 오류 뒤 카운트 진행 중 (count 2)", bTracker.active && bTracker.count === 2);
+		bTracker.onToolResult({ toolName: "todo", input: { text: "- [x] 1\n- [~] 2" } }, mockTask, "요청");
+		check("곁길 알림 (b): todo 도구 부르면 0으로 되돌리고 곁길 끝남", !bTracker.active && bTracker.count === 0);
+		let sawAfterTodo = false;
+		for (let i = 1; i <= 6; i++) {
+			const res = bTracker.onToolResult({ toolName: "read" }, mockTask, "요청");
+			if (res !== null) sawAfterTodo = true;
+		}
+		check("곁길 알림 (b): todo 로 끝난 뒤 도구 사용 시 알림 안 붙음", !sawAfterTodo);
+
+		// 새 요청으로 끝남
+		const bReqTracker = new DetourTracker();
+		bReqTracker.onToolResult(errEv, mockTask, "요청");
+		bReqTracker.onToolResult({ toolName: "read" }, mockTask, "요청");
+		check("곁길 알림 (b): 새 요청 전 진행 중", bReqTracker.active && bReqTracker.count === 1);
+		bReqTracker.reset(); // 새 요청 시 reset()
+		check("곁길 알림 (b): 새 요청으로 곁길 끝남", !bReqTracker.active && bReqTracker.count === 0);
+
+		// (e) 끔 설정·smallModel 꺼짐
+		check("곁길 알림 (e): detour_reminder false 면 항상 끔", detourReminderEnabled({ detour_reminder: false, model_profile: "small" }) === false);
+		check("곁길 알림 (e): detour_reminder true 면 항상 켬", detourReminderEnabled({ detour_reminder: true, model_profile: "off" }) === true);
+		check("곁길 알림 (e): model_profile off 면 비활성화", detourReminderEnabled({ model_profile: "off" }) === false);
+
+		// (f) 반복 알림과 같은 결과에 둘 다 붙음 (가짜 pi emit 방식)
+		const piCombined = createMockPi();
+		kitDefault(piCombined);
+		modesDefault(piCombined);
+
+		await piCombined.emit("input", { text: "반복 및 곁길 합성 시험", source: "interactive" }, fakeCtx);
+		await piCombined.emit("agent_start", {}, fakeCtx);
+
+		// 도구 오류 발생시켜 곁길 시작
+		await piCombined.emit("tool_result", {
+			toolName: "bash",
+			input: { command: "fail.sh" },
+			toolCallId: "comb-err",
+			content: [{ type: "text", text: "Error: build failed" }],
+			isError: true,
+		}, fakeCtx);
+
+		// 도구 1~3은 다른 인자로 호출
+		for (let i = 1; i <= 3; i++) {
+			await piCombined.emit("tool_result", {
+				toolName: "read",
+				input: { path: `other${i}.txt` },
+				toolCallId: `call-${i}`,
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+			}, fakeCtx);
+		}
+
+		// 도구 4, 5, 6은 같은 도구 같은 인자로 3회 연속 호출 (repeatReminder 의 3회째 트리거!)
+		// 동시에 도구 6은 곁길 시작 뒤 6번째 도구 결과 (detourReminder 의 6번째 트리거!)
+		await piCombined.emit("tool_result", {
+			toolName: "read",
+			input: { path: "repeat.txt" },
+			toolCallId: "call-4",
+			content: [{ type: "text", text: "repeat 1" }],
+			isError: false,
+		}, fakeCtx);
+		await piCombined.emit("tool_result", {
+			toolName: "read",
+			input: { path: "repeat.txt" },
+			toolCallId: "call-5",
+			content: [{ type: "text", text: "repeat 2" }],
+			isError: false,
+		}, fakeCtx);
+
+		const res6 = await piCombined.emit("tool_result", {
+			toolName: "read",
+			input: { path: "repeat.txt" },
+			toolCallId: "call-6",
+			content: [{ type: "text", text: "repeat 3" }],
+			isError: false,
+		}, fakeCtx);
+
+		const allTexts = res6.content.map((c) => c.text || "").join("\n");
+		check("곁길 알림 (f): 반복 알림과 곁길 알림이 같은 결과에 둘 다 붙음",
+			allTexts.includes("[반복 알림]") && allTexts.includes("[곁길 알림]"), allTexts);
+	}
+
+	if (origApi !== undefined) process.env.PI_API_KIT = origApi; else delete process.env.PI_API_KIT;
+}
+
+// 0-2) 도구 결과 줄이기
+{
+	const bigText = "A".repeat(10000);
+	const mediumText = "B".repeat(5000);
+	const smallText = "C".repeat(1000);
+	const ON = { prune_tool_results: true }; // 기본 끔이라 시험에서는 켬 (2026-11-30)
+
+	check("pruneToolResultsEnabled: true 면 항상 켬", pruneToolResultsEnabled({ prune_tool_results: true, model_profile: "off" }) === true);
+	check("pruneToolResultsEnabled: false 면 항상 끔", pruneToolResultsEnabled({ prune_tool_results: false, model_profile: "small" }) === false);
+	check("pruneToolResultsEnabled: 설정 없으면 끔 (작은 모델이어도, 2026-11-30)", pruneToolResultsEnabled({ model_profile: "small" }) === false && pruneToolResultsEnabled({ model_profile: "off" }) === false);
+
+	check("getPruneAt: 0~1 사이 값", getPruneAt({ prune_at: 0.5 }) === 0.5);
+	check("getPruneAt: 범위 밖이면 기본 0.6", getPruneAt({ prune_at: 1.5 }) === 0.6 && getPruneAt({ prune_at: -0.1 }) === 0.6);
+	check("getPruneAt: 설정 없으면 기본 0.6", getPruneAt({}) === 0.6);
+
+	check("textCharsOf: 문자열 content", textCharsOf("abc") === 3);
+	check("textCharsOf: text 블록만 셈", textCharsOf([{ type: "text", text: "ab" }, { type: "image", data: "x" }]) === 2);
+
+	// usage 기반 토큰 추정
+	const usageMsgs = [
+		{ role: "user", content: "x" },
+		{ role: "assistant", usage: { input: 5000, output: 1 }, content: [{ type: "text", text: "ok" }] },
+	];
+	check("estimateContextTokens: 마지막 assistant usage 사용 (입력+출력)", estimateContextTokens(usageMsgs).tokens === 5001 && estimateContextTokens(usageMsgs).source === "usage");
+	// pi-ai 의 usage.input 은 캐시에서 읽은 토큰을 뺀 값 -> cacheRead·cacheWrite 도 더해야 실제 문맥 크기
+	const cachedMsgs = [{ role: "assistant", usage: { input: 1000, cacheRead: 19000, cacheWrite: 0, output: 0 }, content: [{ type: "text", text: "ok" }] }];
+	check("estimateContextTokens: 캐시에서 읽은 토큰도 셈", estimateContextTokens(cachedMsgs).tokens === 20000, estimateContextTokens(cachedMsgs));
+	// 마지막 답 뒤에 붙은 도구 결과도 셈 (글자 수 / 3.5)
+	const trailingMsgs = [...cachedMsgs, { role: "toolResult", toolCallId: "t9", content: [{ type: "text", text: "B".repeat(7000) }] }];
+	check("estimateContextTokens: 마지막 답 뒤의 메시지도 더함", estimateContextTokens(trailingMsgs).tokens === 22000, estimateContextTokens(trailingMsgs));
+
+	// usage 없을 때 글자 수 / 3.5
+	const noUsageMsgs = [{ role: "user", content: [{ type: "text", text: "A".repeat(3500) }] }];
+	const est = estimateContextTokens(noUsageMsgs);
+	check("estimateContextTokens: usage 없을 때 글자 수/3.5 어림", est.source === "estimate" && est.tokens === 1000);
+
+	// 한 결과 줄이기
+	const p = pruneText(bigText);
+	check("pruneText: 8192자 넘으면 앞 4096 + marker + 끝 1024", p && p.text.length === 4096 + ("\n\n[… 가운데 4,900자를 줄였습니다 (오래된 도구 결과). 필요하면 파일을 다시 읽거나 명령을 다시 실행하세요 …]\n\n").length + 1024, p?.text.length);
+	check("pruneText: 8192자 이하면 null", pruneText(mediumText) === null);
+
+	// 메시지 content 줄이기
+	const prunedContent = pruneMessageContent([{ type: "text", text: bigText }]);
+	check("pruneMessageContent: text 블록 줄임", prunedContent && prunedContent.removed > 0);
+	check("pruneMessageContent: 그림은 그대로", pruneMessageContent([{ type: "image", data: "x" }]) === null);
+
+	// 문맥 압박 판정
+	const model32k = { contextWindow: 32768 };
+	check("isUnderPressure: 60% 미만은 false", !isUnderPressure(noUsageMsgs, model32k));
+	const pressureMsgs = [{ role: "assistant", usage: { input: 20000, output: 1 }, content: [{ type: "text", text: "ok" }] }];
+	check("isUnderPressure: 60% 이상은 true", isUnderPressure(pressureMsgs, model32k));
+
+	// 실제 메시지 줄이기
+	resetPruneState();
+	const messages = [
+		{ role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "old1.txt" }, id: "tc-old1" }] },
+		{ role: "toolResult", toolCallId: "tc-old1", toolName: "read", content: [{ type: "text", text: bigText }] },
+		{ role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "old2.txt" }, id: "tc-old2" }] },
+		{ role: "toolResult", toolCallId: "tc-old2", toolName: "read", content: [{ type: "text", text: bigText }] },
+		{ role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "recent1.txt" }, id: "tc-recent1" }] },
+		{ role: "toolResult", toolCallId: "tc-recent1", toolName: "read", content: [{ type: "text", text: bigText }] },
+		{ role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "recent2.txt" }, id: "tc-recent2" }] },
+		{ role: "toolResult", toolCallId: "tc-recent2", toolName: "read", content: [{ type: "text", text: bigText }] },
+		{ role: "assistant", usage: { input: 20000, output: 1 }, content: [{ type: "toolCall", name: "read", arguments: { path: "current.txt" }, id: "tc-current" }] },
+		{ role: "toolResult", toolCallId: "tc-current", toolName: "read", content: [{ type: "text", text: bigText }, { type: "image", data: "AAAA", mimeType: "image/png" }] },
+	];
+	const ctx = { model: model32k, ui: { notify: () => {}, setStatus: () => {} } };
+	const res = maybePruneToolResultsForContext({ messages }, ctx, ON);
+	check("도구 결과 줄이기: 큰 오래된 결과만 줄고 최근 2개·이번 turn·그림은 그대로", res.messages[1].content[0].text.length < bigText.length && res.messages[3].content[0].text.length < bigText.length && res.messages[5].content[0].text.length < bigText.length && res.messages[7].content[0].text.length === bigText.length && res.messages[9].content[0].text.length === bigText.length && res.messages[9].content.length === 2);
+
+	// 다음 호출에서도 동일하게 줄임 (바이트까지 같음)
+	const res2 = maybePruneToolResultsForContext({ messages: res.messages }, ctx, ON);
+	check("도구 결과 줄이기: 다음 호출에서도 같은 글로 줄어듦", res.messages[1].content[0].text === res2.messages[1].content[0].text);
+	// 실제로는 context 이벤트가 매번 세션의 원본 메시지를 줌 -> 원본으로 다시 불러도 바이트까지 같아야 함
+	const res3 = maybePruneToolResultsForContext({ messages: structuredClone(messages) }, ctx, ON);
+	check("도구 결과 줄이기: 원본으로 다시 불러도 같은 글", [1, 3, 5].every((i) => res3.messages[i].content[0].text === res.messages[i].content[0].text));
+	// 줄인 뒤 usage 가 작아져 압박이 풀려도 이미 줄인 것은 계속 줄이고, 새로 오래된 것은 줄이지 않음 (앞부분이 바뀌지 않게)
+	const calm = structuredClone(messages);
+	calm[8].usage = { input: 3000, output: 1 };
+	calm.push(
+		{ role: "assistant", usage: { input: 3000, output: 1 }, content: [{ type: "toolCall", name: "read", arguments: { path: "n.txt" }, id: "tc-n1" }] },
+		{ role: "toolResult", toolCallId: "tc-n1", toolName: "read", content: [{ type: "text", text: bigText }] },
+	);
+	const before = getPruneStateCount();
+	const res4 = maybePruneToolResultsForContext({ messages: calm }, ctx, ON);
+	check("도구 결과 줄이기: 압박이 풀려도 줄인 것은 그대로 줄임", [1, 3, 5].every((i) => res4.messages[i].content[0].text === res.messages[i].content[0].text));
+	check("도구 결과 줄이기: 압박이 없으면 새로 줄이지 않음", res4.messages[7].content[0].text === bigText && res4.messages[9].content[0].text === bigText && getPruneStateCount() === before);
+
+	// 글자당 토큰은 usage 로 잼 (로그는 1.6자 안팎): 앞의 70,000자에 usage 43,750 -> 1.6, 뒤의 16,000자는 10,000 토큰
+	const calMsgs = [
+		{ role: "user", content: [{ type: "text", text: "C".repeat(70000) }] },
+		{ role: "assistant", usage: { input: 3750, cacheRead: 40000, output: 0 }, content: [] },
+		{ role: "toolResult", toolCallId: "cal1", content: [{ type: "text", text: "D".repeat(16000) }] },
+	];
+	const cal = estimateContextTokens(calMsgs);
+	check("estimateContextTokens: 글자당 토큰을 usage 로 잼", cal.tokens === 53750 && Math.abs(cal.charsPerToken - 1.6) < 0.001, cal);
+
+	// 한 번 줄인 뒤에는 한도의 20% 더 늘 때까지 새로 줄이지 않고, 그 뒤에는 한꺼번에 줄임 (캐시가 버려지는 횟수를 줄임)
+	{
+		resetPruneState();
+		const big = (c) => [{ type: "text", text: c.repeat(10000) }];
+		const turn = (id, input) => [
+			{ role: "assistant", usage: { input, output: 0 }, content: [{ type: "toolCall", name: "read", arguments: { path: id }, id }] },
+			{ role: "toolResult", toolCallId: id, toolName: "read", content: big(id[0]) },
+		];
+		const cfgG = { prune_tool_results: true, prune_at: 0.3 };
+		const ctxG = { model: { contextWindow: 100000 }, ui: { notify: () => {} } };
+		const short = (r, i) => r.messages[i].content[0].text.length < 10000;
+		const m3 = [...turn("t1", 1000), ...turn("t2", 20000), ...turn("t3", 40000)];
+		const g1 = maybePruneToolResultsForContext({ messages: m3 }, ctxG, cfgG);
+		check("줄이기 간격: 처음 넘으면 줄임 (t1)", short(g1, 1) && !short(g1, 3) && !short(g1, 5) && pruneMod.getPruneState().events === 1, pruneMod.getPruneState());
+		const m4 = [...m3, ...turn("t4", 50000)];
+		const g2 = maybePruneToolResultsForContext({ messages: m4 }, ctxG, cfgG);
+		check("줄이기 간격: 조금 늘어서는 새로 줄이지 않음 (t2 그대로, t1 은 계속 줄임)", short(g2, 1) && !short(g2, 3) && pruneMod.getPruneState().events === 1, pruneMod.getPruneState());
+		const m5 = [...m4, ...turn("t5", 60000)];
+		const g3 = maybePruneToolResultsForContext({ messages: m5 }, ctxG, cfgG);
+		check("줄이기 간격: 한도의 20% 넘게 늘면 밀린 것을 한꺼번에 (t2·t3)", short(g3, 1) && short(g3, 3) && short(g3, 5) && !short(g3, 7) && !short(g3, 9) && pruneMod.getPruneState().events === 2, pruneMod.getPruneState());
+		const m6 = [...m5, ...turn("t6", 90000)];
+		pruneMod.getPruneState().nextAt = 1e9; // 간격 조건은 막아 두고 85% 조건만 보게
+		const g4 = maybePruneToolResultsForContext({ messages: m6 }, ctxG, cfgG);
+		check("줄이기 간격: 한도의 85% 를 넘으면 간격과 상관없이 줄임", short(g4, 7) && pruneMod.getPruneState().events === 3, pruneMod.getPruneState());
+	}
+
+	// 끔 설정
+	resetPruneState();
+	const off = maybePruneToolResultsForContext({ messages }, ctx, { prune_tool_results: false, model_profile: "small" });
+	check("도구 결과 줄이기: 끔 설정이면 그대로", off.messages[1].content[0].text === bigText);
+
+	// 세션 바뀌면 초기화
+	resetPruneState();
+	maybePruneToolResultsForContext({ messages }, ctx, ON);
+	resetPruneState();
+	const afterReset = maybePruneToolResultsForContext({ messages }, ctx, ON);
+	check("도구 결과 줄이기: 세션 초기화 후 다시 줄임", afterReset.messages[1].content[0].text.length < bigText.length);
+
+	// /doctor 한 줄
+	const docLine = doctorPruneSummary({ prune_tool_results: true, prune_at: 0.6 }, 2);
+	check("doctorPruneSummary: 켬/끔·비율·문턱·개수", docLine.includes("켬") && docLine.includes("60%") && docLine.includes("8,192자") && docLine.includes("2개"), docLine);
 }
 
 // 1) 세 꼴 해석 (extractToolCalls)

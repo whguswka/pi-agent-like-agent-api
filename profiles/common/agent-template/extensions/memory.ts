@@ -523,7 +523,7 @@ export default function (pi: ExtensionAPI) {
 
 	// /new·/resume: 이 세션에 요청이 여럿이면 다음 세션에 넘길 요약을 남길지 한 번 묻는다 (모델에게 한 번 묻는 것이라)
 	pi.on("session_before_switch", async (event: any, ctx: any) => {
-		if (!recallOn() || W.handoff || W.turns < HANDOFF_MIN || (globalThis as any).__piMode === "plan" || (globalThis as any).__piSwitchQuiet) return;
+		if (process.env.PI_SUBAGENT === "1" || !recallOn() || W.handoff || W.turns < HANDOFF_MIN || (globalThis as any).__piMode === "plan" || (globalThis as any).__piSwitchQuiet) return;
 		try {
 			if (!ctx?.hasUI || !ctx.isIdle()) return;
 		} catch {

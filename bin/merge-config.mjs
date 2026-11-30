@@ -70,9 +70,9 @@ function mergeObj(u, t, p, changes, where) {
 	return u;
 }
 
-// 키트의 기본값이 바뀐 settings.json 항목: 사용자 값이 지난 템플릿의 값이거나 예전 키트 기본값이면(직접 고치지 않음) 새 기본값으로.
-//  defaultModel: 2026-10 GPT-6.1 Sol 은 회사 계정의 주간 사용량이 반나절 만에 끝나 기본을 GPT-5.6 Sol 깊이 생각하기로 (gpt-6.0-sol 은 2026-10-06.5 까지의 기본)
-const KIT_DEFAULTS = { defaultModel: ["gpt-6.0-sol", "gpt-6.1-sol"] };
+// 키트의 기본값이 바뀐 settings.json 항목: 사용자 값이 지난 템플릿의 값이거나 예전 키트 기본값/없어진 id면(직접 고치지 않음) 새 기본값으로.
+//  defaultModel: 2026-10 GPT-5.6 Sol 깊이 생각하기 -> 2026-11 gpt-6
+const KIT_DEFAULTS = { defaultModel: ["gpt-6.0-sol", "gpt-6.1-sol", "gpt-5.6-sol-think", "gpt-5.6-sol-fast", "claude-sonnet-5"] };
 function updateKitDefaults(u, t, p, changes) {
 	for (const [k, old] of Object.entries(KIT_DEFAULTS)) {
 		if (!(k in t) || !(k in u) || u[k] === t[k]) continue;

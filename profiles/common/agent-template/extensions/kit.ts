@@ -24,7 +24,15 @@ import { isAbsolute, join, resolve } from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { localPython, NB_FIND_PY, pythonCandidates, runProc } from "./lib/python.ts";
-import { call, decodeText, isBridge as relayIsBridge, isTaskRequest, isVerbalAnswer, msgText, nbRun, type RelayError, shouldBounceTextOnly, shown as shownPath, shq, smallModel, type Target, target, TEXT_ONLY_BOUNCE_PROMPT, transformInput, workDir } from "./lib/relay.ts";
+import {
+	call, decodeText, isBridge as relayIsBridge, isTaskRequest, isVerbalAnswer, msgText, nbRun, type RelayError,
+	shouldBounceTextOnly, shown as shownPath, shq, smallModel, type Target, target, TEXT_ONLY_BOUNCE_PROMPT,
+	transformInput, workDir,
+} from "./lib/relay.ts";
+import {
+	doctorPruneSummary, getPruneAt, maybePruneToolResultsForContext, pruneToolResultsEnabled, resetPruneState,
+	textCharsOf,
+} from "./lib/prune.ts";
 
 const agentDirRaw = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const kitHome = process.env.PI_KIT_HOME || "";
@@ -95,6 +103,35 @@ function getCompactThinkingConfig(): string {
 	if (v === "keep") return "keep";
 	if (typeof v === "string" && v) return v;
 	return "off";
+}
+
+/** 도구 인자를 키 순서로 정렬해 같은 인자인지 비교할 때 씀 */
+function sortJsonValue(value: any): any {
+	if (Array.isArray(value)) return value.map(sortJsonValue);
+	if (value !== null && typeof value === "object") {
+		const sorted: any = {};
+		for (const key of Object.keys(value).sort()) sorted[key] = sortJsonValue(value[key]);
+		return sorted;
+	}
+	return value;
+}
+/** 도구 이름+인자의 동일 여부 판정용 키 (인자는 키 순서 정렬한 JSON) */
+function toolCallKey(toolName: string, input: any): string {
+	return `${toolName}:${JSON.stringify(sortJsonValue(input ?? {}))}`;
+}
+/** 인자 앞부분 미리보기 (500자) */
+function toolArgsPreview(input: any, cap = 500): string {
+	const s = JSON.stringify(sortJsonValue(input ?? {}));
+	return s.length <= cap ? s : `${s.slice(0, cap)}… (+${s.length - cap}자)`;
+}
+
+/** 같은 도구 반복 알림 켜기 여부: bridge.json repeat_reminder 가 true/false 면 그것을 따르고, 없으면 smallModel() 을 따름 */
+export function repeatReminderEnabled(cfg?: any): boolean {
+	let conf = cfg;
+	if (conf === undefined) conf = readBridgeConfig();
+	if (conf?.repeat_reminder === true) return true;
+	if (conf?.repeat_reminder === false) return false;
+	return smallModel(conf);
 }
 export function doctorCompactThinkingSummary(pi?: { getThinkingLevel?: () => string }): string {
 	const cfg = getCompactThinkingConfig();
@@ -1728,6 +1765,7 @@ export default function (pi: ExtensionAPI) {
 	// (/reload 는 Copilot 새 대화를 열어 느리므로 쓰지 않음. /remember 와 같은 방식)
 	const E: { note: string } = ((globalThis as any).__piKitEnv ||= { note: "" });
 	pi.on("session_start", async (event: any, ctx: any) => {
+		if (process.env.PI_SUBAGENT === "1") return;
 		if (event?.reason !== "reload") E.note = "";
 		checkVersionChange(ctx);
 		notifyCopyHint(ctx);
@@ -2127,43 +2165,46 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_start", async () => {
 		asked = 0;
 	});
-	pi.registerTool({
-		name: "ask_user",
-		label: "사용자에게 묻기",
-		description:
-			"사용자에게 고르기 창으로 묻고 답을 받는다 (답을 받아 같은 요청에서 이어 일함). questions 에 질문 1~4개: question(물을 것과 왜 묻는지), " +
-			"options(고를 것 2~6개, 각각 '이름 — 고르면 어떻게 되는지'. 없으면 글로 답을 받음), recommended(추천하는 options 의 번호, 0부터), multi(여러 개 고르기). " +
-			`'${ASK_OTHER}' 은 늘 붙는다. 한 요청에 ${ASK_MAX}번까지, 이 도구를 부르는 답에는 다른 도구를 함께 넣지 않는다`,
-		promptSnippet: "사용자만 정할 수 있는 것을 고르기 창으로 묻고 답을 받아 이어서 일하기",
-		promptGuidelines: [ASK_GUIDE],
-		parameters: Type.Object({
-			questions: Type.Array(
-				Type.Object({
-					question: Type.String({ description: "물을 것 (왜 묻는지 짧게 포함)" }),
-					options: Type.Optional(Type.Array(Type.String(), { description: "고를 것 2~6개 ('이름 — 고르면 어떻게 되는지')" })),
-					recommended: Type.Optional(Type.Integer({ description: "추천하는 options 의 번호 (0부터)" })),
-					multi: Type.Optional(Type.Boolean({ description: "여러 개를 고를 수 있으면 true" })),
-				}),
-				{ description: `질문 1~${ASK_QUESTIONS}개 (한 번에 모아서)` },
-			),
-		}),
-		async execute(_id: string, params: any, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: any) {
-			const reply = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
-			const all: AskQ[] = (Array.isArray(params?.questions) ? params.questions : []).filter((q: any) => q && String(q.question ?? "").trim());
-			if (!all.length) return reply("questions 에 물을 것을 주세요 (question 과 고를 것 options)");
-			if (!ctx?.hasUI) return reply("이 실행 방식(화면 없음)에서는 사용자에게 물을 수 없습니다. 질문을 답에 적어 마치세요 (사용자가 다음 요청에서 답합니다)");
-			if (asked >= ASK_MAX) return reply(`이번 요청에서 이미 ${ASK_MAX}번 물었습니다. 더 묻지 말고 받은 답으로 진행하거나, 남은 질문을 답에 적어 마치세요`);
-			asked++;
-			const qs = all.slice(0, ASK_QUESTIONS);
-			const answers: string[] = [];
-			for (let k = 0; k < qs.length; k++) {
-				const a = await askOne(ctx, qs[k], k, qs.length, signal);
-				if (a === undefined) return reply(askResult(qs, answers, true, all.length - qs.length));
-				answers.push(a);
-			}
-			return reply(askResult(qs, answers, false, all.length - qs.length));
-		},
-	});
+	if (process.env.PI_SUBAGENT !== "1") {
+		pi.registerTool({
+			name: "ask_user",
+			label: "사용자에게 묻기",
+			description:
+				"사용자에게 고르기 창으로 묻고 답을 받는다 (답을 받아 같은 요청에서 이어 일함). questions 에 질문 1~4개: question(물을 것과 왜 묻는지), " +
+				"options(고를 것 2~6개, 각각 '이름 — 고르면 어떻게 되는지'. 없으면 글로 답을 받음), recommended(추천하는 options 의 번호, 0부터), multi(여러 개 고르기). " +
+				`'${ASK_OTHER}' 은 늘 붙는다. 한 요청에 ${ASK_MAX}번까지, 이 도구를 부르는 답에는 다른 도구를 함께 넣지 않는다`,
+			promptSnippet: "사용자만 정할 수 있는 것을 고르기 창으로 묻고 답을 받아 이어서 일하기",
+			promptGuidelines: [ASK_GUIDE],
+			parameters: Type.Object({
+				questions: Type.Array(
+					Type.Object({
+						question: Type.String({ description: "물을 것 (왜 묻는지 짧게 포함)" }),
+						options: Type.Optional(Type.Array(Type.String(), { description: "고를 것 2~6개 ('이름 — 고르면 어떻게 되는지')" })),
+						recommended: Type.Optional(Type.Integer({ description: "추천하는 options 의 번호 (0부터)" })),
+						multi: Type.Optional(Type.Boolean({ description: "여러 개를 고를 수 있으면 true" })),
+					}),
+					{ description: `질문 1~${ASK_QUESTIONS}개 (한 번에 모아서)` },
+				),
+			}),
+			async execute(_id: string, params: any, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: any) {
+				const reply = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
+				if (process.env.PI_SUBAGENT === "1") return reply("서브 에이전트는 사용자에게 직접 물을 수 없습니다.");
+				const all: AskQ[] = (Array.isArray(params?.questions) ? params.questions : []).filter((q: any) => q && String(q.question ?? "").trim());
+				if (!all.length) return reply("questions 에 물을 것을 주세요 (question 과 고를 것 options)");
+				if (!ctx?.hasUI) return reply("이 실행 방식(화면 없음)에서는 사용자에게 물을 수 없습니다. 질문을 답에 적어 마치세요 (사용자가 다음 요청에서 답합니다)");
+				if (asked >= ASK_MAX) return reply(`이번 요청에서 이미 ${ASK_MAX}번 물었습니다. 더 묻지 말고 받은 답으로 진행하거나, 남은 질문을 답에 적어 마치세요`);
+				asked++;
+				const qs = all.slice(0, ASK_QUESTIONS);
+				const answers: string[] = [];
+				for (let k = 0; k < qs.length; k++) {
+					const a = await askOne(ctx, qs[k], k, qs.length, signal);
+					if (a === undefined) return reply(askResult(qs, answers, true, all.length - qs.length));
+					answers.push(a);
+				}
+				return reply(askResult(qs, answers, false, all.length - qs.length));
+			},
+		});
+	}
 	pi.registerCommand("docs", {
 		description: "설치된 라이브러리의 설명 보기 (모델에게 묻지 않음): /docs <모듈[.이름]> [찾을 말]. 문서 폴더 ~/pi-docs 도 찾음",
 		handler: async (args, ctx) => {
@@ -2206,6 +2247,7 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify("상태를 확인하는 중입니다 (몇 초 걸림)...", "info");
 			const lines = await doctorLines();
 			lines.push(doctorCompactThinkingSummary(thinkingPi));
+			if (pruneToolResultsEnabled()) lines.push(doctorPruneSummary());
 			if (!isBridge()) lines.push("도구 호출 진단: /doctor 도구");
 			show(ctx, "doctor", lines);
 		},
@@ -2251,10 +2293,47 @@ export default function (pi: ExtensionAPI) {
 		if (shown && ctx.hasUI) show(ctx, shown, undefined);
 	});
 
+	// 같은 도구·같은 인자 반복 알림 (DeepSeek Harness 의 repeat-tool-reminder 를 참고해 pi 키트에 맞춤)
+	let lastRepeatKey: string | null = null;
+	let lastRepeatCount = 0;
+	pi.on("agent_start", async () => {
+		lastRepeatKey = null;
+		lastRepeatCount = 0;
+	});
+	pi.on("tool_result", async (event: any) => {
+		try {
+			if (!repeatReminderEnabled()) return;
+			if (!event?.toolName) return;
+			const key = toolCallKey(event.toolName, event.input);
+			if (key === lastRepeatKey) {
+				lastRepeatCount++;
+			} else {
+				lastRepeatKey = key;
+				lastRepeatCount = 1;
+				return;
+			}
+			if (![3, 5, 8].includes(lastRepeatCount)) return;
+			const text =
+				lastRepeatCount === 3
+					? "[반복 알림] 같은 도구를 같은 인자로 다시 불렀습니다. 앞 결과를 먼저 살피고, 일이 안 끝났으면 다른 방법을 쓰세요."
+					: `[반복 알림] ${event.toolName} 도구를 같은 인자로 ${lastRepeatCount}회 연속 불렀습니다.\n인자: ${toolArgsPreview(event.input)}\n이 인자로 다시 부르지 말고 앞 결과를 보고 다른 접근을 하세요.`;
+			const content = Array.isArray(event.content) ? [...event.content, { type: "text", text }] : [{ type: "text", text }];
+			return { content };
+		} catch {}
+	});
+
 	// 작은 모델 방어: 글로 샌 도구 호출 받아내기 및 생각 글 걷어내기
 	let recoveredNotified = false;
 	pi.on("session_start", async () => {
 		recoveredNotified = false;
+		resetPruneState();
+	});
+
+	// 도구 결과 줄이기: 문맥 압박 때 오래된 큰 도구 결과의 가운데를 줄임 (기본 끔, bridge.json prune_tool_results: true 로 켬)
+	pi.on("context", async (event: any, ctx: any) => {
+		if (!pruneToolResultsEnabled()) return;
+		const result = maybePruneToolResultsForContext(event, ctx);
+		return result;
 	});
 
 	pi.on("message_end", async (event: any, ctx: any) => {

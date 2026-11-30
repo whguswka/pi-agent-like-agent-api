@@ -820,8 +820,17 @@ condition: "(?i)\\b(drop|truncate)\\s+table\\b"
 | `todo_open` | `false` | `true` 면 새 작업이 생길 때 작업판을 편집기 탭에 엶 (세션에 한 번, 조용히. 언제든 `/todo open`, [3-5](#3-5-작업-모드-plan-mode)) |
 | `review_model` | (지금 모델) | `/review` 에 쓸 모델 (모델 id, 또는 `provider/id`). id 만 적으면 지금 모델과 같은 제공자에서. `"same"` 이면 지금 모델 그대로 ([3-5](#3-5-작업-모드-plan-mode)) |
 | `model_profile` | `"small"` | 작은 모델 방어: 글로 샌 도구 호출과 생각 글 자동 처리, 작업 지시를 말로만 설명하면 한 번 되돌림 (`"small"` 켬, `"default"`·`"off"` 끔. 기본은 켬) |
+| `repeat_reminder` | (없음) | 같은 도구를 같은 인자로 3·5·8회 연속 부를 때 도구 결과 끝에 알림. `true` 면 항상 켬, `false` 면 끔, 없으면 `model_profile: small` 과 같음 (API 키트 기본은 켬) |
+| `detour_reminder` | (없음) | 작업 중 도구 오류 뒤 곁길로 빠졌을 때 6·12·20번째 결과 끝에 원래 단계·요청을 알림. `true` 면 항상 켬, `false` 면 끔, 없으면 `model_profile: small` 과 같음 (API 키트 기본은 켬) |
+| `subagent` | (없음) | 서브 에이전트 도구 켜기. `true` 면 항상 켬, `false` 면 끔, 없으면 `model_profile: small` 과 같음 (API 키트 기본은 켬) |
+| `subagent_parallel` | `2` | 서브 에이전트 병렬 동시 실행 최대 수 (기본 2) |
+| `subagent_timeout_minutes` | `20` | 서브 에이전트 실행 시간 한도(분 단위, 기본 20분) |
+| `prune_tool_results` | `false` | 문맥 압박 시 오래된 큰 도구 결과 가운데를 줄임. `true` 면 켬 (기본 끔: Qwen 긴 작업 시험에서 정답은 같고 시간 이득이 없었음) |
+| `prune_at` | `0.6` | 줄이기를 시작하는 문맥 비율 (0~1). 모델 문맥 한도 대비 이 비율을 넘으면 시도. 예: `0.5` |
 | `copy_hint` | `true` | code-server 터미널에서 복사하는 법 안내 (Shift+끌기 후 Ctrl+C). `false` 면 끔 |
 | `compact_thinking` | `off` | 대화 요약 동안만 생각 수준을 바꾸고 끝나면 되돌림. 생각이 길어 요약이 실패하는 것을 막음. `off` 면 끔, `keep` 이면 변경 안 함, pi 의 다른 수준 이름(`low` 등)이면 그 수준으로. |
+
+- 모델이 긴 파일을 쓸 때 pi 가 멈칫하지 않도록, 스트리밍으로 오는 도구 인자를 조각마다 처음부터 다시 해석하지 않고 0.2초에 한 번만 해석합니다. 최종 인자는 호출이 끝날 때 한 번 더 해석해 그대로입니다 (`compat/stream-args.mjs`, 설정 없음. pi 번들 파일은 바꾸지 않고 불러올 때만 고침).
 
 - 작업 기록([5장 메모리](#메모리))은 `/recall off` 로 끕니다 (`~/.pi/agent/work-log/settings.json` 에 적힘). 문서 찾기([3-9](#3-9-설치된-라이브러리의-설명-찾기-docs))의 문서 폴더는 환경 변수 `PI_DOCS_DIR` 로 바꿉니다 (기본 `~/pi-docs`).
 - git 기준점 제안([3-6](#3-6-되돌리기-undo))을 어디서도 받지 않으려면 `~/.pi/agent/git-offer.json` 에 `{"enabled": false}` 를 적습니다 ('아니요' 한 폴더 목록 `declined` 도 이 파일에 있음. 환경 변수 `PI_GIT_OFFER=0` 도 됨). 묻는 창은 2분 안에 답이 없으면 그냥 넘어가고 다음 세션에 다시 묻습니다.

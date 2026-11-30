@@ -16,6 +16,8 @@ export PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_API_KIT=1
 export PI_KIT_HOME="$PI_HOME"
 CLI="$PI_HOME/runtime/dist/bundle/cli.js"
 URL_BASE="file://$PI_HOME"
+# Linux 전용. 키트 개발용 PC 시험(uname *_NT*)에서만 /c/... 를 드라이브 글자 주소로 바꿈 (Linux 에서는 그대로)
+case "$(uname -s)" in *_NT*) case "$PI_HOME" in /?/*) URL_BASE="file:///${PI_HOME:1:1}:${PI_HOME:2}" ;; esac ;; esac
 # code-server·VS Code 터미널에서는 fullscreen 화면으로 (kit-config.sh 의 pi_tui_args: 직접 --tui-mode 를 줬거나 settings.json 에 tuiMode 가 있으면 그대로)
 if [ -t 0 ] && [ -t 1 ]; then _tui="$(pi_tui_args "$@")"; [ -n "$_tui" ] && set -- "$@" $_tui; fi
 ARGS=()
@@ -32,6 +34,8 @@ if ! pi_node_ok "$NODE"; then
   # cli.js 는 require(esm) 을 써서 Node 20.15~20.18 에서 실패 -> 실제 진입점 cli-runtime.js 를 직접 실행
   CLI="${CLI%cli.js}cli-runtime.js"
 fi
+# 스트리밍 도구 인자 재파싱 최적화 훅 (DeepSeek Harness 개선을 pi 번들에 적용)
+ARGS+=(--import "$URL_BASE/compat/stream-args.mjs")
 # stdin 처리 공통 함수
 _pip_has_print_token() {
 	for a in "$@"; do

@@ -12,6 +12,8 @@
 | `typebox` | 1.3.27 | MIT — `runtime/node_modules/typebox/license` | `runtime/node_modules/typebox/` (694) | https://github.com/sinclairzx81/typebox |
 | `jiti` | 2.7.0 | MIT — `runtime/node_modules/jiti/LICENSE` | `runtime/node_modules/jiti/` (12) | https://github.com/unjs/jiti |
 
+- 서브 에이전트 확장 및 에이전트 예제: pi (MIT) — https://github.com/earendil-works/pi (packages/coding-agent examples/subagent)
+
 ## npm 배포본 (원본 대조용)
 공식 배포본을 내려받아 아래 해시와 비교하면 같은 파일인지 확인할 수 있습니다.
 `integrity` 는 npm 레지스트리가 기록하는 값과 같은 형식이고, sha512(hex) 는 Windows `certutil -hashfile <파일> SHA512` 결과와 비교할 수 있습니다.

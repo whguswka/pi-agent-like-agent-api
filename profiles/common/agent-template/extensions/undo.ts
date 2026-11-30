@@ -283,7 +283,7 @@ export default function (pi: ExtensionAPI) {
 		if (!rel || rel.startsWith("..") || resolve(rel) === rel) return; // 작업 폴더 밖의 파일: 안의 파일을 고칠 때 다시 봄
 		checked.add(key);
 		const cfg = offerConfig();
-		if (cfg.enabled === false || /^(0|off|false|no)$/i.test(process.env.PI_GIT_OFFER || "")) return; // 끔 (시험용 HOME 은 환경 변수로)
+		if (process.env.PI_SUBAGENT === "1" || cfg.enabled === false || /^(0|off|false|no)$/i.test(process.env.PI_GIT_OFFER || "")) return; // 끔 (시험용 HOME 은 환경 변수로)
 		if (cfg.declined?.[key] || gitOfferBlocked(dir)) return;
 		try {
 			if ((await git(dir, ["rev-parse", "--is-inside-work-tree"], 5000)).trim() === "true") return;

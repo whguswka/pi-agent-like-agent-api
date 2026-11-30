@@ -53,7 +53,7 @@ import { base, parseShell, strip, writtenPaths } from "./lib/shell.ts";
 // ---------------------------------------------------------------------------
 
 /** 키트가 설치하는 확장 (install.sh·update.sh 의 KIT_EXT 와 같게. tests/test_hooks.mjs 가 확인). 이 밖의 파일이 '내 훅' */
-export const KIT_EXT = ["copilot-session.ts", "jupyter.ts", "guard.ts", "notify.ts", "kit.ts", "undo.ts", "modes.ts", "memory.ts", "files.ts", "wiki.ts", "hooks.ts", "rules.ts", "herdr-blocked.ts", "print-exit.ts"];
+export const KIT_EXT = ["copilot-session.ts", "jupyter.ts", "guard.ts", "notify.ts", "kit.ts", "undo.ts", "modes.ts", "memory.ts", "files.ts", "wiki.ts", "hooks.ts", "rules.ts", "subagent.ts", "herdr-blocked.ts", "print-exit.ts"];
 
 const agentDir = () => process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const userConfigFile = () => process.env.PI_COPILOT_USER_CONFIG || join(agentDir(), "bridge.json");
@@ -601,7 +601,7 @@ export default function (pi: ExtensionAPI) {
 	};
 	const workDir = (ctx: any): WorkDir => (globalThis as any).__piWorkDir || { remote: false, cwd: ctx?.cwd || process.cwd() };
 	/** 묻는지: 화면이 있고 확인 모드가 아닐 때 (확인 모드는 쓰기마다 그쪽이 물음) */
-	const canAsk = (ctx: any) => !!ctx?.hasUI && (globalThis as any).__piMode !== "ask";
+	const canAsk = (ctx: any) => process.env.PI_SUBAGENT !== "1" && !!ctx?.hasUI && (globalThis as any).__piMode !== "ask";
 	const post = (ctx: any, lines: string[]) => {
 		if (!lines.length || ctx?.mode !== "tui" || typeof pi.appendEntry !== "function") return;
 		try {
@@ -686,7 +686,7 @@ export default function (pi: ExtensionAPI) {
 			const known = st.index && typeof st.index === "object" ? st.index : {};
 			let dec = known[key];
 			if (dec !== "yes" && dec !== "no") {
-				if (!ctx?.hasUI) return { note: `(문서 목록 ${cfg.index} 이 없어 링크를 달지 않았습니다)`, view: "" };
+				if (!ctx?.hasUI || process.env.PI_SUBAGENT === "1") return { note: `(문서 목록 ${cfg.index} 이 없어 링크를 달지 않았습니다)`, view: "" };
 				const yes = await ctx.ui.confirm(
 					"문서 목록",
 					`새 문서 ${d.rel} 을(를) 만들었습니다.\n이 프로젝트 문서의 링크를 모아 둘 ${cfg.index} 를 만들까요?\n\n` +

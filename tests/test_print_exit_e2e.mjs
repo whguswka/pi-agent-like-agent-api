@@ -57,6 +57,8 @@ server.listen(0, "127.0.0.1", () => {
 writeFileSync(serverFile, serverSrc);
 
 function startServer(mode) {
+  // 앞 서버가 적은 포트가 남아 있으면 새 서버가 적기 전에 그 (닫힌) 포트를 읽음: Windows 처럼 Node 가 50ms 안에 뜨지 않으면 'Connection error'
+  rmSync(portFile, { force: true });
   return new Promise((resolve, reject) => {
     const child = spawn(NODE, [serverFile], {
       env: { ...process.env, FAKE_MODE: mode, PORT_FILE: portFile },

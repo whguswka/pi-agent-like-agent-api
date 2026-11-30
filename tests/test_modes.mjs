@@ -1741,6 +1741,68 @@ rmSync(TW, { recursive: true, force: true });
 		&& textB_reopen.includes("끝났던 단계 1개가 다시 안 끝난 것으로 바뀌었습니다")
 		&& !textB_reopen.includes("다시 넣지 않아도 됩니다"), textB_reopen);
 
+	// C: 곁길 알림 (detour reminder) 시험 (modes.ts 실제 이벤트 처리기)
+	{
+		const detourCfg = process.env.PI_COPILOT_USER_CONFIG || CFG;
+		wr(detourCfg, JSON.stringify({ model_profile: "small" }));
+		await on.input[0]({ text: "곁길 알림 통합 시험 요청", source: "interactive" }, ctx);
+		await on.agent_start[0]({}, ctx);
+		await tools.todo.execute("c-init", { text: "- [x] 1단계 준비\n- [x] 2단계 데이터\n- [~] 3단계 모델 학습\n- [ ] 4단계 배포" }, undefined, undefined, ctx);
+
+		const runToolResult = async (toolName, input = {}, isError = false, text = "ok") => {
+			let currentEv = { toolName, input, content: [{ type: "text", text }], isError };
+			for (const f of on.tool_result) {
+				const res = await f(currentEv, ctx);
+				if (res?.content !== undefined) currentEv.content = res.content;
+			}
+			return currentEv;
+		};
+
+		// 1) 오류 발생으로 곁길 시작
+		const errRes = await runToolResult("bash", { command: "python train.py" }, true, "Traceback (most recent call last):\n  File train.py, line 5\nRuntimeError: CUDA out of memory");
+		const hasDetourAtStart = errRes.content.some((c) => c.text?.includes("[곁길 알림]"));
+		check("C: 오류 발생 시 곁길 시작 (그 결과에는 곁길 알림 없음)", !hasDetourAtStart);
+
+		// 2) 도구 1~5회: 알림 없음
+		let sawDetour1to5 = false;
+		for (let i = 1; i <= 5; i++) {
+			const res = await runToolResult("read", { path: `log${i}.txt` });
+			if (res.content.some((c) => c.text?.includes("[곁길 알림]"))) sawDetour1to5 = true;
+		}
+		check("C: 1~5회 도구 사용에는 알림 없음", !sawDetour1to5);
+
+		// 3) 도구 6회: [곁길 알림] 덧붙음
+		const res6 = await runToolResult("write", { path: "fix.py" });
+		const text6 = res6.content.map((c) => c.text).join("\n");
+		check("C: 6회 도구 사용에 [곁길 알림] 붙음 (3단계 모델 학습, 원래 요청, Traceback 의 실제 오류 줄 포함)",
+			text6.includes("[곁길 알림]")
+			&& text6.includes("'3/4 단계: 3단계 모델 학습'")
+			&& text6.includes("RuntimeError: CUDA out of memory") && !text6.includes("Traceback (most recent call last):")
+			&& text6.includes('원래 요청: "곁길 알림 통합 시험 요청"')
+			&& text6.includes("3단계로 돌아가세요"), text6);
+
+		// 4) todo 도구 호출 시 곁길 종료
+		await tools.todo.execute("c-todo", { text: "- [x] 1단계 준비\n- [x] 2단계 데이터\n- [~] 3단계 모델 학습\n  - [~] 메모리 절약 최적화\n- [ ] 4단계 배포" }, undefined, undefined, ctx);
+		let sawAfterTodo = false;
+		for (let i = 1; i <= 6; i++) {
+			const res = await runToolResult("read", { path: `check${i}.txt` });
+			if (res.content.some((c) => c.text?.includes("[곁길 알림]"))) sawAfterTodo = true;
+		}
+		check("C: todo 도구 호출로 곁길 끝남 (이후 6회 도구 써도 알림 안 붙음)", !sawAfterTodo);
+
+		// 5) 새 사용자 요청 시 곁길 종료
+		await runToolResult("bash", { command: "err.sh" }, true, "Error: fail");
+		await runToolResult("read", { path: "a.txt" });
+		await on.input[0]({ text: "새 사용자 요청", source: "interactive" }, ctx);
+		await on.agent_start[0]({}, ctx);
+		let sawAfterNewInput = false;
+		for (let i = 1; i <= 6; i++) {
+			const res = await runToolResult("read", { path: `after${i}.txt` });
+			if (res.content.some((c) => c.text?.includes("[곁길 알림]"))) sawAfterNewInput = true;
+		}
+		check("C: 새 사용자 요청으로 곁길 끝남 (이후 6회 도구 써도 알림 안 붙음)", !sawAfterNewInput);
+	}
+
 	process.env.PI_COPILOT_USER_CONFIG = oldCfg || undefined;
 	if (oldCfg === undefined) delete process.env.PI_COPILOT_USER_CONFIG;
 	rmSync(TR, { recursive: true, force: true });

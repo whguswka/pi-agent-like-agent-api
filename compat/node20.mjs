@@ -45,6 +45,15 @@ define(Object, "groupBy", (items, fn) => Object.assign(Object.create(null), Obje
 const workerThreads = require("node:worker_threads");
 if (typeof workerThreads.markAsUncloneable !== "function") workerThreads.markAsUncloneable = () => {};
 
+// undici 8.12+(pi 1.5 이후 번들)는 불러올 때 zlib 의 zstd 함수(Node 22.15+)를 .bind 해서, 없으면 시작하자마자
+//  "Cannot read properties of undefined (reading 'bind')" 로 멈춤 (2026-11-25, pi 1.6.0 을 Node 20.15.1 에서 실측).
+//  없는 것만 채우고, 실제로 부르면 분명한 오류를 냄. 서버가 zstd 로 답하지 않도록 node20-hooks.mjs 가 HTTPS 요청의
+//  accept-encoding 에서 zstd 를 뺌 (HTTP 요청은 원래 gzip, deflate 만 알림)
+const zlib = require("node:zlib");
+for (const n of ["createZstdCompress", "createZstdDecompress", "zstdCompress", "zstdDecompress", "zstdCompressSync", "zstdDecompressSync"]) {
+  if (typeof zlib[n] !== "function") zlib[n] = function () { throw new Error(`zlib.${n} 은 Node ${process.version} 에 없음 (Node 22.15 이상 필요)`); };
+}
+
 // node:fs 의 globSync, node:module 의 enableCompileCache 는 ESM named import 라서
 // pi 번들에서 import 할 때만 shim 모듈로 연결 (resolve hook)
 register("./node20-hooks.mjs", import.meta.url);

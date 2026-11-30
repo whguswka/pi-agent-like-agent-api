@@ -118,6 +118,22 @@ export function smallModel(cfg?: any): boolean {
 	if (profile === "default" || profile === "off") return false;
 	return onNotebook() && !isBridge();
 }
+
+/** 서브 에이전트 도구 켜기 여부: bridge.json subagent 가 true/false 면 따르고, 없으면 smallModel() 을 따름 (API 키트 기본 켬, PC 키트 기본 꺼짐) */
+export function subagentEnabled(cfg?: any): boolean {
+	let conf = cfg;
+	if (conf === undefined) {
+		const cfgPath = process.env.PI_COPILOT_USER_CONFIG || resolve(process.env.PI_CODING_AGENT_DIR || resolve(homedir(), ".pi", "agent"), "bridge.json");
+		try {
+			conf = JSON.parse(readFileSync(cfgPath, "utf8"));
+		} catch {
+			conf = {};
+		}
+	}
+	if (conf?.subagent === true) return true;
+	if (conf?.subagent === false) return false;
+	return smallModel(conf);
+}
 /** pi 설정 안에서도 두 키트가 함께 써야 하는 파일. 일반 target()은 jupyter의 설정 경로를 PC로 보내므로 이 용도에는 이 함수를 쓴다. */
 export function notebookTarget(path: string, wd: WorkDir = workDir()): Target {
 	const home = notebookHome(wd);
