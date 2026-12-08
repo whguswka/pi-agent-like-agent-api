@@ -40,6 +40,7 @@ import { isPlanDoc, projectRel } from "./lib/paths.ts";
 import { NB_PY, nbUpload, notebookHome, notebookMode, onNotebook, readTarget, removeTarget, runHere, writeTarget, SESSION, shq, shown, target, transformInput, userAsk, workDir, type WorkDir } from "./lib/relay.ts";
 import { base, parseShell, strip } from "./lib/shell.ts";
 import { detourReminderEnabled, DetourTracker } from "./lib/detour.ts";
+import { cleanRequestTitle, refineTitles, sanitizeTodoItem } from "./lib/todo-title.ts";
 export { detourReminderEnabled, isToolResultError, extractFirstErrorLine, extractFirstRequestLine, getStepInfo, formatDetourReminder, DetourTracker } from "./lib/detour.ts";
 
 export type Mode = "plan" | "ask" | "auto";
@@ -851,7 +852,8 @@ export function mrComment(found: string, o: { who: string; when: Date; focus?: s
 //  localhost 서버 대신 HTML 파일 (~/.pi/agent/todo/board.html, 2026-11-02.1 은 프로젝트마다 <프로젝트>.html): 브라우저가 3초마다 옆의 .data.js 만 다시 읽는다.
 //  모델은 목록과 상태만 보내고, 시각·진행률은 이 확장이 적는다 (모델이 적은 시각은 믿기 어려움). 승인한 계획의 단계도 같은 목록으로
 export type TodoStatus = "todo" | "doing" | "done";
-export type TodoItem = { level: number; text: string; status: TodoStatus; started: number | null; ended: number | null; approx?: boolean };
+/** text 는 모델이 보낸 글 그대로 (같은 단계인지 볼 때와 모델에게 다시 알릴 때 씀). title 은 todo_title_model 이 다듬은 화면용 제목 */
+export type TodoItem = { level: number; text: string; status: TodoStatus; started: number | null; ended: number | null; approx?: boolean } & Partial<{ id: string; title: string; note: string; files: string[]; acceptance: string }>;
 export type RemovedStep = {
 	text: string;
 	path?: string;
@@ -864,6 +866,10 @@ export type RemovedStep = {
 	why: "dropped" | "reopened" | "reset";
 };
 export const REMOVED_MAX = 50;
+/** P2-2: 계획 재편 이력(planHistory) 상한 */
+export const PLAN_HISTORY_MAX = 20;
+/** P2-2: 의도적 단계 재편·통폐합 이력 (removed 와 분리, 위젯은 계획 변경 배지로만 표시) */
+export type PlanHistoryEntry = { at: number; kind: "replan" | "merge"; fromCount: number; toCount: number; dropped: RemovedStep[] };
 export type TodoState = {
 	v: 1;
 	project: string;
@@ -871,16 +877,20 @@ export type TodoState = {
 	remote: boolean;
 	source: "todo" | "plan";
 	request: string;
+	/** P1-1: 작업 제목 (taskTitle 이 있으면 그 글, 정제된 lastReq). 예전 작업판에는 없음 */
+	title?: string;
 	created: number;
 	updated: number;
 	updates: number;
 	items: TodoItem[];
 	removed?: RemovedStep[];
+	/** P2-2: 의도적 단계 재편 이력 (removed 와 분리) */
+	planHistory?: PlanHistoryEntry[];
 	// 목록이 다 끝나지 않은 채 요청이 끝난 때 (모델이 남은 단계를 고치지 않고 답을 끝냄). 목록을 고치거나 다음 요청이 시작되면 지움
 	stopped?: number | null;
 };
-type TodoLine = { level: number; text: string; status: TodoStatus };
-type TodoMeta = { project: string; cwd: string; remote: boolean; request: string; source?: "todo" | "plan" };
+type TodoLine = { level: number; text: string; status: TodoStatus } & Partial<{ id: string; note: string; files: string[]; acceptance: string }>;
+type TodoMeta = { project: string; cwd: string; remote: boolean; request: string; source?: "todo" | "plan"; title?: string };
 export const TODO_MAX = 60;
 const TODO_MARKS: Record<string, TodoStatus> = { "": "todo", " ": "todo", "~": "doing", ">": "doing", "-": "doing", "/": "doing", "*": "doing", x: "done", X: "done", v: "done", V: "done", "✓": "done", "✔": "done" };
 export const TODO_GUIDE =
@@ -890,9 +900,10 @@ const TODO_HELP = "목록을 읽지 못했습니다. text 에 '- [ ] 할 일' �
 export const TODO_PLAN_MODE =
 	"계획 모드라 할 일 목록은 그대로 두었습니다. 계획은 답에 번호를 붙인 단계로 적어 주세요 (사용자가 계획을 승인하면 그 단계로 목록이 바뀝니다)";
 // 목록을 만든 뒤 작업이 이어지는데 고치지 않으면 도구 결과에 짧은 안내 (2026-11-02 실사용 시험: 처음에 만들고 끝에 한 번에 [x] 만 보내
-//  단계마다의 시각이 모두 어림이 됨). 목록을 고친 뒤 다른 도구가 이만큼 쓰이면, 그래도 고치지 않으면 TODO_NUDGE_AGAIN 번째에 한 번 더
-export const TODO_NUDGE_AT = 3;
-export const TODO_NUDGE_AGAIN = 8;
+//  단계마다의 시각이 모두 어림이 됨). 목록을 고친 뒤 다른 도구가 이만큼 쓰이면 한 번만 안내한다 (2026-12-05 P0-3: 읽기 도구는 세지 않고,
+//  설정 todo_nudge_at·todo_gate_at·todo_gate_mode 로 조정. 기본 6/15/block)
+export const TODO_NUDGE_AT = 6;
+export const TODO_NUDGE_AGAIN = 15;
 /** todo_confirm 에서 '등록하지 않음' 을 고른 뒤 todo 결과 (그 요청 동안 같은 글) */
 export const TODO_CONFIRM_SKIPPED = "사용자가 이 목록을 작업판에 올리지 않기로 했습니다. 이번 요청에서는 todo 를 다시 부르지 말고 그대로 진행하세요.";
 /** 단계 바꿈 확인에서 '바꾸지 않음' 을 고른 뒤 todo 결과 */
@@ -913,13 +924,14 @@ export function fitPlan(plan: TodoState, lines: TodoLine[]): TodoLine[] | null {
 	const out: TodoLine[] = [];
 	let k = -1;
 	lines.forEach((l, i) => {
-		if (l.level !== 0) return void out.push(l);
+		if (l.level !== 0) return void out.push({ ...l });
 		k++;
-		out.push({ ...l, text: plan.items[tops[k]].text });
+		// P1-1: id·note·files·acceptance 보존 — 새 목록이 보내지 않은 필드는 계획(앞 목록)의 것을 그대로 이어 감
+		out.push({ ...l, text: plan.items[tops[k]].text, id: plan.items[tops[k]].id ?? l.id, note: l.note ?? plan.items[tops[k]].note, files: l.files ?? plan.items[tops[k]].files, acceptance: l.acceptance ?? plan.items[tops[k]].acceptance });
 		// 모델이 하위 단계를 보내지 않은 단계: 계획의 하위 작업은 그대로 둠 (2026-11-05: 하위 작업이 든 계획. 끝났다고 하면 하위도 끝남)
 		if (i + 1 < lines.length && lines[i + 1].level > 0) return;
 		const end = k + 1 < tops.length ? tops[k + 1] : plan.items.length;
-		for (let j = tops[k] + 1; j < end; j++) out.push({ level: plan.items[j].level, text: plan.items[j].text, status: l.status === "done" ? "done" : plan.items[j].status });
+		for (let j = tops[k] + 1; j < end; j++) out.push({ level: plan.items[j].level, text: plan.items[j].text, status: l.status === "done" ? "done" : plan.items[j].status, id: plan.items[j].id, note: plan.items[j].note, files: plan.items[j].files, acceptance: plan.items[j].acceptance });
 	});
 	return out;
 }
@@ -945,7 +957,11 @@ export function readTodo(text: unknown): TodoRead {
 		const mark = m ? m[3] : (b as RegExpMatchArray)[2];
 		if (/^\[.?\]$/.test(body)) continue;
 		// 글에 적은 진행 표시 '(끝남)'·'(완료)'·✅·'(하던 중)' 도 진행으로 읽고 글에서 뗌. 끝남은 칸이 비어 있어도 끝남
-		const raw = body.replace(/\*\*/g, "").trim();
+		//  P1-1: 제목 끝 [id:p1] 태그는 stripMarks 전에 먼저 떼어 (id 로 받고) 태그 자체가 진행 표시로 오독되지 않게 함
+		const tagged = String(body).replace(/\*\*/g, "").trim();
+		const idTag = tagged.match(/^(.*?)\s*\[id:([^\s\]]+)\]\s*$/);
+		const raw = (idTag ? idTag[1] : tagged).trim();
+		const item0 = idTag ? idTag[2] : undefined;
 		const text = stripMarks(raw);
 		if (!text) continue;
 		if (out.length >= TODO_MAX) {
@@ -959,13 +975,83 @@ export function readTodo(text: unknown): TodoRead {
 		while (widths.length && width < widths[widths.length - 1]) widths.pop();
 		if (!widths.length || width > widths[widths.length - 1]) widths.push(width);
 		const level = m?.[2]?.includes(".") ? m[2].split(".").length - 1 : widths.length - 1; // '1.2' 는 번호대로
-		out.push({ level, text: cut(text, 120), status });
+		out.push({ level, text: cut(text, 120), status, ...(item0 ? { id: item0 } : {}) });
 	}
 	// 첫 항목은 0 단계부터, 한 번에 한 단계씩만 깊어지게 (3 단계까지)
 	for (let i = 0; i < out.length; i++) out[i].level = i === 0 ? 0 : Math.min(out[i].level, out[i - 1].level + 1, 3);
 	return r;
 }
 export const parseTodo = (text: unknown): TodoLine[] => readTodo(text).lines;
+/** P1-1 구조화 입력(items) 검증 + DFS 평탄화: 중복 id·없는 parent·순환 거부, 부모 직후 자식이 연속 배치, 깊이 최대 3.
+ *  오류면 오류 글자 배열을, 정상이면 TodoLine[] 을 준다 (items 는 {id,title,status,parent?,note?,files?,acceptance?} 배열) */
+export function normalizeStructuredTodo(items: any[]): { lines?: TodoLine[]; errors?: string[] } {
+	const errors: string[] = [];
+	const byId = new Map<string, any>();
+	for (const it of items || []) {
+		const id = String(it?.id ?? "").trim();
+		if (!id || id.length > 32) { errors.push("항목 id 가 없거나 길다 (1~32자)"); continue; }
+		if (byId.has(id)) errors.push(`항목 id '${id}' 가 중복입니다 (같은 id 로 한 번만 보내 주세요)`);
+		else byId.set(id, it);
+	}
+	for (const it of items || []) {
+		const p = it?.parent;
+		if (p && !byId.has(String(p))) errors.push(`항목 '${String(it?.id ?? "?")}' 의 parent '${p}' 가 목록에 없습니다`);
+	}
+	// 순환 확인 (visited/stack)
+	if (!errors.length) {
+		const state = new Map<string, 0 | 1 | 2>();
+		const walk = (id: string): boolean => {
+			if (state.get(id) === 2) return true;
+			if (state.get(id) === 1) return void errors.push(`항목 id 사이클: '${id}'`);
+			state.set(id, 1);
+			const it = byId.get(id);
+			if (it?.parent && !walk(String(it.parent))) state.set(id, 2);
+			else state.set(id, 2);
+			return errors.length > 0;
+		};
+		for (const id of [...byId.keys()]) if (!errors.length) walk(id);
+	}
+	if (errors.length) return { errors };
+	// DFS 평탄화: 입력 순서가 뒤섞여도 부모 직후 자식이 연속 배치
+	const kids = new Map<string, any[]>();
+	const roots: any[] = [];
+	for (const it of items) {
+		if (it?.parent) {
+			const p = String(it.parent);
+			if (!kids.has(p)) kids.set(p, []);
+			kids.get(p)!.push(it);
+		} else roots.push(it);
+	}
+	for (const [p, ks] of kids) ks.sort((a, b) => items.indexOf(a) - items.indexOf(b));
+	const out: TodoLine[] = [];
+	const push = (it: any, level: number) => {
+		const line: TodoLine = { level, text: String(it.title ?? "").trim().slice(0, 120), status: it.status === "doing" ? "doing" : it.status === "done" ? "done" : "todo", id: String(it.id) };
+		if (it.note) line.note = String(it.note).slice(0, 500);
+		if (Array.isArray(it.files) && it.files.length) line.files = it.files.map(String).slice(0, 8);
+		if (it.acceptance) line.acceptance = String(it.acceptance).slice(0, 200);
+		out.push(line);
+		for (const k of kids.get(String(it.id)) || []) if (level < 3) push(k, level + 1);
+	};
+	for (const r of roots) push(r, 0);
+	if (!out.length) return { errors: ["항목이 비어 있습니다"] };
+	if (out.length > TODO_MAX) return { errors: [`${TODO_MAX}개까지 받습니다 (지금 ${out.length}개)`] };
+	return { lines: out };
+}
+/** P1-1 공통 매칭: ① 같은 id → ② textKey 일치 → ③ 같은 번호 + nearText (호출측에서 번호·nearText 판정과 함께 사용) */
+export function itemMatch(oldItem: { id?: string; text: string }, newLine: TodoLine): "id" | "text" | "near" | null {
+	if (oldItem.id && newLine.id && oldItem.id === newLine.id) return "id";
+	if (textKey(oldItem.text) === textKey(newLine.text)) return "text";
+	return null;
+}
+/** 신규 작업 전체가 [ ] 면 첫 leaf 만 doing 으로 승격 (mergeTodo 순수 함수 시험은 여기 안 거침) */
+export function promoteFirstTodo(lines: TodoLine[]): TodoLine[] {
+	if (!lines.length || lines.every((l) => l.status !== "todo")) return lines;
+	if (lines.some((l) => l.status !== "todo")) return lines; // 이미 진행 표시가 있으면 그대로
+	const out = lines.map((l) => ({ ...l }));
+	const firstLeaf = out.findIndex((l, i) => !(i + 1 < out.length && out[i + 1].level > l.level));
+	if (firstLeaf >= 0) out[firstLeaf].status = "doing";
+	return out;
+}
 /** todo 결과에 덧붙이는 말: 읽지 못한 것·뜻이 바뀐 것을 '고쳤습니다' 만으로 넘기지 않음 (2026-11-06 사용자: 체크가 안 됐는데 성공으로 답해 모델이 된 줄 앎).
  *  prev·next 는 같은 작업을 고칠 때의 앞뒤 목록 */
 export function todoNotes(
@@ -979,13 +1065,16 @@ export function todoNotes(
 	if (r.over) out.push(`${TODO_MAX}개까지만 받아 뒤의 ${r.over}개는 넣지 않았습니다 (단계를 묶어 ${TODO_MAX}개 안으로 보내 주세요)`);
 	if (r.marks) out.push(`글에 적은 진행 표시 ${r.marks}개는 체크로 읽고 글에서 뺐습니다 (진행은 [x]·[~] 로 적어 주세요)`);
 	if (prev && next) {
+		// P1-1: 같은 id 가 있으면 글이 달라도 같은 단계 (제목만 바뀐 경우 거짓 '목록에서 빠졌습니다' 경고 방지)
 		const now = new Map(next.items.map((it) => [textKey(it.text), it.status]));
+		const nowIds = new Set(next.items.map((it) => it.id).filter(Boolean) as string[]);
+		const gone = (it: TodoItem) => (it.id ? !nowIds.has(it.id) : !now.has(textKey(it.text)));
 		const back = prev.items.filter((it) => it.status === "done" && now.has(textKey(it.text)) && now.get(textKey(it.text)) !== "done");
 		if (back.length) out.push(`끝났던 단계 ${back.length}개가 다시 안 끝난 것으로 바뀌었습니다 ('${cut(back[0].text, 40)}'${back.length > 1 ? " 등" : ""}). 실수면 [x] 로 다시 보내 주세요`);
 		if (removed === undefined) {
 			if (next.items.length < prev.items.length) out.push(`단계 수가 ${prev.items.length}개에서 ${next.items.length}개로 줄었습니다. 빠뜨린 것이면 목록 전체를 다시 보내 주세요`);
 		} else {
-			const unstarted = prev.items.filter((it, idx) => !hasKids(prev.items, idx) && it.status === "todo" && !now.has(textKey(it.text)));
+			const unstarted = prev.items.filter((it, idx) => !hasKids(prev.items, idx) && it.status === "todo" && gone(it));
 			if (unstarted.length) {
 				const names = unstarted.slice(0, 3).map((it) => `'${cut(it.text, 40)}'`).join(", ") + (unstarted.length > 3 ? " …" : "");
 				out.push(`시작하지 않은 단계 ${names} 가 목록에서 빠졌습니다. 빠뜨린 것이면 그 단계만 다시 넣어 보내 주세요`);
@@ -1071,6 +1160,9 @@ const removedLabel = (s: { removed?: RemovedStep[] }): string => {
 	const r = removedSummary(s.removed);
 	return r ? ` · 뺀 단계 ${r.count}개 (${r.time})` : "";
 };
+/** P2-2: 뜻있는 계획 재편·통폐합 이력은 '계획 변경 N건' 으로 따로 표시 (removed 노이즈와 분리) */
+const planHistoryLabel = (s: { planHistory?: PlanHistoryEntry[] }): string =>
+	s.planHistory?.length ? ` · 계획 변경 ${s.planHistory.length}건` : "";
 function removedNotice(added: RemovedStep[]): string {
 	if (!added.length) return "";
 	const drops = added.filter((r) => r.why === "dropped");
@@ -1125,7 +1217,7 @@ export function mergeTodo(
 	lines: TodoLine[],
 	now: number,
 	meta: TodoMeta,
-	opts?: { sameTask?: boolean; range?: { from: number; to: number }; outRemoved?: RemovedStep[] },
+	opts?: { sameTask?: boolean; replan?: boolean; range?: { from: number; to: number }; outRemoved?: RemovedStep[] },
 ): TodoState {
 	const old = prev?.items || [];
 	const key = textKey;
@@ -1149,7 +1241,8 @@ export function mergeTodo(
 		if (j >= 0) used.add(j);
 		return j;
 	};
-	const match = lines.map((p) => find((o) => o.level === p.level && key(o.text) === key(p.text)));
+	// P1-1 itemMatch 우선순위: ① 둘 다 id가 있으면 id 일치 → ② textKey 일치. (조건만 따로find에서 used 처리해 두 번째 find가 항상 -1을 받는 잘못을 막음)
+	const match = lines.map((p) => find((o) => o.level === p.level && (!!p.id && !!o.id ? o.id === p.id : key(o.text) === key(p.text))));
 	const fresh = !prev || used.size === 0; // 글이 같은 단계가 하나도 없으면 새 작업 (앞 목록의 시각을 쓰지 않음)
 	// 글만 조금 고친 단계: 같은 번호의 자리 (전혀 다른 글이면 시각을 물려받지 않고 옛 단계는 dropped 로 기록)
 	if (!fresh) {
@@ -1164,6 +1257,16 @@ export function mergeTodo(
 	const items: TodoItem[] = lines.map((p, i) => {
 		const o = !fresh && match[i] >= 0 ? old[match[i]] : null;
 		const it: TodoItem = { level: p.level, text: p.text, status: p.status, started: o?.started ?? null, ended: o?.ended ?? null };
+		// P1-1: id·note·files·acceptance 보존 (새 목록에 없으면 앞 목록 것을 이어 감 — 제목·메모만 바뀐 경우에도 같은 단계)
+		const id = p.id ?? o?.id;
+		const note = p.note ?? o?.note;
+		const files = p.files ?? o?.files;
+		const acceptance = p.acceptance ?? o?.acceptance;
+		if (id) it.id = id;
+		if (note) it.note = note;
+		if (files?.length) it.files = files;
+		if (acceptance) it.acceptance = acceptance;
+		if (o?.title && o.text === p.text) it.title = o.title;
 		if (o?.approx) it.approx = true;
 		if (p.status === "todo") [it.started, it.ended, it.approx] = [null, null, undefined];
 		if (p.status === "doing") {
@@ -1180,6 +1283,23 @@ export function mergeTodo(
 		for (let j = i + 1; j < items.length && items[j].level > items[i].level; j++) if (items[j].status !== "done") endTodo(items[j], now, since);
 	}
 	for (const it of items) if (it.approx === undefined) delete it.approx;
+	// P1-1 지연 발급: 계획(plan) 이거나 앞 목록·새 목록에 id 가 있을 때만, 판정·dropped 계산이 끝난 뒤에도
+	//  id 가 없는 새 항목에 겹치지 않는 미사용 p<max+1>(하위 p<top>.<k>) 번호를 붙임. 텍스트 전용 목록은 id 없이 동작.
+	if (meta.source === "plan" || old.some((o) => o.id) || lines.some((l) => l.id)) {
+		const usedIds = [...old, ...items].flatMap((x) => (x.id ? [x.id] : []));
+		let maxTop = 0;
+		for (const id of usedIds) maxTop = Math.max(maxTop, Number(String(id).match(/^p(\d+)/)?.[1] || 0));
+		for (const it of items) {
+			if (it.id) continue;
+			if (it.level === 0) it.id = `p${++maxTop}`;
+			else {
+				const topId = items.slice(0, items.indexOf(it)).filter((x) => x.level === 0).at(-1)?.id || `p${maxTop}`;
+				const n = Math.max(0, ...usedIds.filter((x) => x.startsWith(`${topId}.`)).map((x) => Number(x.slice(topId.length + 1)) || 0));
+				it.id = `${topId}.${n + 1}`;
+			}
+			usedIds.push(it.id); // 방금 붙인 id 도 다음 채번이 보도록 (하위 둘이 p2.1 을 같이 받지 않게)
+		}
+	}
 	rollUp(items);
 	const added: RemovedStep[] = [];
 	if (same) {
@@ -1212,7 +1332,7 @@ export function mergeTodo(
 		}
 		opts?.outRemoved?.push(...added);
 	}
-	const removed = same ? [...(prev?.removed || []), ...added].slice(-REMOVED_MAX) : [];
+	const removed = same ? [...(prev?.removed || []), ...(opts?.replan ? [] : added)].slice(-REMOVED_MAX) : [];
 	return {
 		v: 1,
 		project: meta.project,
@@ -1220,20 +1340,24 @@ export function mergeTodo(
 		remote: meta.remote,
 		source: meta.source || "todo",
 		request: (same ? prev?.request || meta.request : meta.request) || "",
+		...(meta.title || same && prev?.title ? { title: (meta.title || prev!.title)! } : {}),
 		created: same ? (prev as TodoState).created : now,
 		updated: now,
 		updates: same ? (prev as TodoState).updates + 1 : 1,
 		items,
 		...(removed.length ? { removed } : {}),
+		...(opts?.replan && added.length ? { planHistory: [...(prev?.planHistory || []), { at: now, kind: (lines.length < old.length ? "merge" : "replan") as "merge" | "replan", fromCount: old.length, toCount: lines.length, dropped: added }].slice(-PLAN_HISTORY_MAX) } : same && prev?.planHistory?.length ? { planHistory: prev.planHistory } : {}),
 	};
 }
-/** 승인한 계획의 단계 -> 목록 (첫 단계는 하는 중) */
+/** 승인한 계획의 단계 -> 목록 (첫 단계는 하는 중. P1-1: p1..pN id 는 mergeTodo 의 지연 발급이 붙임) */
 export const planTodo = (steps: string[], now: number, meta: TodoMeta): TodoState =>
 	mergeTodo(null, steps.map((text, i) => ({ level: 0, text, status: i === 0 ? "doing" : "todo" })), now, { ...meta, source: "plan" });
 /** 계획을 다듬어 다시 승인: 끝나지 않은 목록(prev)이 있으면 이어 붙임. 앞 목록에서 끝난 단계와 글이 같거나 (끝남) 을 붙인 단계는 끝남,
  *  남은 첫 단계가 하는 중. 같은 단계의 시작·끝 시각과 처음 요청은 이어 감 (겹치는 단계가 없으면 mergeTodo 가 새 목록으로) */
 export function replanTodo(prev: TodoState | null, steps: string[], now: number, meta: TodoMeta, kids: TodoLine[][] = [], opts?: { sameTask?: boolean }): TodoState {
 	const old = prev?.items.length && !todoSummary(prev).all ? prev : null;
+	// P2-2: 계획 재편으로 빠진 단계는 removed 가 아니라 planHistory 에 남긴다
+	const o2 = { ...(opts || {}), replan: true } as { sameTask?: boolean; replan?: boolean };
 	const key = textKey;
 	const doneOld = new Set((old?.items || []).filter((it) => it.level === 0 && it.status === "done").map((it) => key(it.text)));
 	const lines: TodoLine[] = [];
@@ -1253,7 +1377,7 @@ export function replanTodo(prev: TodoState | null, steps: string[], now: number,
 		const s0 = sub.find((x) => x.status !== "done");
 		if (s0) s0.status = "doing";
 	}
-	return mergeTodo(old, lines, now, { ...meta, source: "plan" }, opts);
+	return mergeTodo(old, lines, now, { ...meta, source: "plan" }, o2);
 }
 /** "[N단계 완료]": 맨 위 단계 N (과 그 하위 단계)을 끝내고 다음 단계를 하는 중으로. 바뀌었으면 true */
 export function stepDone(s: TodoState, n: number, now: number): boolean {
@@ -1278,7 +1402,7 @@ export function stepDone(s: TodoState, n: number, now: number): boolean {
 	[s.updated, s.updates, s.stopped] = [now, s.updates + 1, null];
 	return true;
 }
-export function todoSummary(s: TodoState | null) {
+export function todoSummary(s: TodoState | null, show = (it: TodoItem) => it.text) {
 	const items = s?.items || [];
 	const no = todoNumbers(items);
 	const leaves = items.flatMap((it, i) => (hasKids(items, i) ? [] : [[it, no[i]] as const]));
@@ -1290,7 +1414,7 @@ export function todoSummary(s: TodoState | null) {
 		total: leaves.length,
 		done,
 		pct: leaves.length ? Math.round((done * 100) / leaves.length) : 0,
-		current: cur ? `${cur[1]} ${cur[0].text}` : "",
+		current: cur ? `${cur[1]} ${show(cur[0])}` : "",
 		all,
 		started: starts.length ? Math.min(...starts) : null,
 		ended: all ? Math.max(...items.map((it) => it.ended ?? 0)) : null,
@@ -1298,17 +1422,22 @@ export function todoSummary(s: TodoState | null) {
 }
 /** 입력창 위 목록 (한 글로: pi 화면은 항목 10개까지만 보여 줌). 승인한 계획은 예전 모양 그대로 */
 export function todoWidget(s: TodoState & { no?: number }): string {
-	const sum = todoSummary(s);
+	// 라벨·진행 메모는 여기서 보일 때만 뺀다 (저장한 글은 그대로, 작업판에는 전체 글). 승인한 계획의 글은 빼지 않음
+	const tidy = s.source !== "plan" && userConfig().todo_title_sanitize !== false;
+	const shown = (it: TodoItem) => it.title || (tidy && sanitizeTodoItem(it.text, s.request).text) || it.text;
+	const sum = todoSummary(s, shown);
 	const no = todoNumbers(s.items);
 	const mark = (it: TodoItem) => (it.status === "done" ? "x" : it.status === "doing" ? "~" : " ");
 	const stop = !sum.all && s.stopped ? " · 요청 끝 (남은 단계 있음)" : "";
 	const task = s.no ? ` · 작업 #${s.no}` : "";
 	const gate = (s as Task).gate;
 	const gateText = gate ? ` · ${gate.state === "wait" ? "리뷰 대기" : gate.state === "fix" ? "리뷰에서 고칠 것" : "리뷰 통과"} (${gate.step}단계${gate.by ? ` · ${gate.by}` : ""})` : "";
+	// P0-3: 끝나지 않은 목록이면 항상 지금 하는 단계를 헤더에 표시 (소스 todo/plan 공통)
+	const curText = !sum.all && sum.current ? ` · 진행 중: ${cut(sum.current, 28)}` : "";
 	const head =
 		s.source === "plan"
-			? `── 계획 진행 ${sum.done}/${sum.total}${gateText}${rangeLabel(s as Task)}${removedLabel(s)}${sum.all && !gate ? " · 모두 완료 (다음 요청 때 닫힘)" : stop}${task} · 작업판: /todo open ──`
-			: `── 할 일 ${sum.done}/${sum.total} (${sum.pct}%)${removedLabel(s)}${sum.all ? " · 모두 끝남 (다음 요청 때 닫힘)" : stop}${task} · 작업판: /todo open ──`;
+			? `── 계획 진행 ${sum.done}/${sum.total}${gateText}${rangeLabel(s as Task)}${removedLabel(s)}${planHistoryLabel(s)}${sum.all && !gate ? " · 모두 완료 (다음 요청 때 닫힘)" : stop}${curText}${task} · 작업판: /todo open ──`
+			: `── 할 일 ${sum.done}/${sum.total} (${sum.pct}%)${removedLabel(s)}${planHistoryLabel(s)}${sum.all ? " · 모두 끝남 (다음 요청 때 닫힘)" : stop}${curText}${task} · 작업판: /todo open ──`;
 	// 12줄이 넘으면 맨 위 단계와 지금 단계(하는 중, 없으면 남은 첫 단계)의 하위 단계만 (다른 단계는 하위 단계 수만). 2026-11-05 실제 Copilot: 5단계 + 하위 22개
 	let show = s.items.map((it, i) => i);
 	const kidsOf = (i: number) => {
@@ -1328,7 +1457,7 @@ export function todoWidget(s: TodoState & { no?: number }): string {
 	const lines = show.map((i) => {
 		const it = s.items[i];
 		const [n, d] = folded.has(i) ? leafDone(kidsOf(i)) : [0, 0];
-		return `${"   ".repeat(it.level)} [${mark(it)}] ${no[i]}${s.source === "plan" && it.level === 0 ? "." : ""} ${it.text}${n ? ` (하위 ${d}/${n})` : ""}`;
+		return `${"   ".repeat(it.level)} [${mark(it)}] ${no[i]}${s.source === "plan" && it.level === 0 ? "." : ""} ${shown(it)}${n ? ` (하위 ${d}/${n})` : ""}`;
 	});
 	return [head, ...lines.slice(0, 12), ...(lines.length > 12 ? [`     … 외 ${lines.length - 12}개`] : [])].join("\n");
 }
@@ -1388,6 +1517,13 @@ export type Task = TodoState & {
 	state: TaskState;
 	closed: number | null;
 	manual?: boolean;
+	/** 이 작업을 진행한 세션 id (P1-3 후속 수정 라운드 병합용. 예전 작업판에는 없음) */
+	sessionId?: string;
+	/** 같은 작업의 수정 라운드 수 (P1-3) */
+	rounds?: number;
+	/** 이 pi 의 키트 ("api": 노트북의 API 키트, "pc": 업무 PC 키트). 리뷰 관문의 holder */
+	/** 자동 보관(pruneBoard)으로 이관된 작업 (P2-1) */
+	autoPruned?: boolean;
 	/** 마지막으로 이 작업을 진행한 키트 (api/pc). 예전 작업판에는 없을 수 있음. */
 	by?: "api" | "pc";
 	alias?: string[];
@@ -1398,19 +1534,21 @@ export type Task = TodoState & {
 };
 // 같은 단계인지 볼 때의 글: 진행 표시는 빼고 봄 (전에 '(끝남)' 이 글에 들어간 채 저장된 작업도 같은 작업으로)
 export const textKey = (t: string) => stripMarks(t).replace(/\s+/g, " ").trim().toLowerCase();
-/** 목록의 단계 가운데 작업의 단계 글이나 alias 와 같은 것이 있는지 */
-export const overlapsTask = (t: Task, lines: { text: string }[]) => {
+/** 목록의 단계 가운데 작업의 단계 글이나 alias 와 같은 것이 있는지 (P1-1: id 도 함께 봄) */
+export const overlapsTask = (t: Task, lines: { text: string; id?: string }[]) => {
 	const known = new Set([...t.items.map((it) => textKey(it.text)), ...(t.alias || [])]);
-	return lines.some((l) => known.has(textKey(l.text)));
+	const knownIds = new Set(t.items.map((it) => it.id).filter(Boolean) as string[]);
+	return lines.some((l) => (!!l.id && knownIds.has(l.id)) || known.has(textKey(l.text)));
 };
 /** 새 목록이 이 작업의 남은(끝나지 않은) 맨 위 단계를 반 넘게 담는지 (같은 작업을 이어 가는 목록인지).
  *  2026-11-04 실제 Copilot: 급한 일의 목록에 앞 작업의 끝난 단계 하나를 넣어 보내, 겹친다고 같은 작업으로 보면 앞 작업의 목록이 급한 일로 바뀜 */
-export function keepsTask(t: Task, lines: { text: string }[]): boolean {
+export function keepsTask(t: Task, lines: { text: string; id?: string }[]): boolean {
 	const keys = new Set(lines.map((l) => textKey(l.text)));
+	const lineIds = new Set(lines.map((l) => l.id).filter(Boolean) as string[]);
 	const tops = t.items.flatMap((it, i) => (it.level === 0 ? [it] : []));
 	const open = tops.map((it, k) => ({ it, k })).filter((x) => x.it.status !== "done");
 	if (!open.length) return true;
-	const hit = open.filter(({ it, k }) => keys.has(textKey(it.text)) || (!!t.lastTop?.[k] && keys.has(t.lastTop[k]))).length;
+	const hit = open.filter(({ it, k }) => (!!it.id && lineIds.has(it.id)) || keys.has(textKey(it.text)) || (!!t.lastTop?.[k] && keys.has(t.lastTop[k]))).length;
 	return hit * 2 >= open.length;
 }
 export type Board = { v: 2; next: number; updated: number; tasks: Task[]; imported?: string[] };
@@ -1508,15 +1646,31 @@ export function addTask(b: Board, s: TodoState, now: number): Task {
 /** 같은 작업의 목록을 바꿈 (번호·상태·by 는 그대로. 단계가 다시 열리면 저절로 완료된 작업은 다시 진행) */
 export function putTask(t: Task, s: TodoState, now: number) {
 	const removed = s.removed?.length ? s.removed : t.removed;
-	const keep = { id: t.id, no: t.no, state: t.state, closed: t.closed, by: t.by, ...(removed?.length ? { removed: removed.slice(-REMOVED_MAX) } : {}) };
+	const keep = { id: t.id, no: t.no, state: t.state, closed: t.closed, by: t.by, ...(removed?.length ? { removed: removed.slice(-REMOVED_MAX) } : {}), ...(s.planHistory?.length ? { planHistory: s.planHistory.slice(-PLAN_HISTORY_MAX) } : t.planHistory?.length ? { planHistory: t.planHistory.slice(-PLAN_HISTORY_MAX) } : {}) };
 	Object.assign(t, s, keep);
 	if (t.state === "done" && !t.manual && !todoSummary(t).all) [t.state, t.closed] = ["doing", null];
 	finishIfDone(t, now);
 }
-export function pruneBoard(b: Board) {
-	const closed = b.tasks.filter((t) => !isOpen(t)).sort((x, y) => (y.closed ?? 0) - (x.closed ?? 0));
-	const drop = new Set(closed.slice(BOARD_KEEP).map((t) => t.id));
-	if (drop.size) b.tasks = b.tasks.filter((t) => !drop.has(t.id));
+export function pruneBoard(b: Board, now?: number, cfg?: any): Task[] {
+	// 레거시 단일 인자 호출(test_modes ): BOARD_KEEP 개수만 (설정·일수·paused 적용 안 함)
+	if (now === undefined) {
+		const closed = b.tasks.filter((t) => !isOpen(t)).sort((x, y) => (y.closed ?? 0) - (x.closed ?? 0));
+		const drop = new Set(closed.slice(BOARD_KEEP).map((t) => t.id));
+		if (drop.size) b.tasks = b.tasks.filter((t) => !drop.has(t.id));
+		return [];
+	}
+	const keepDays = Number.isInteger(cfg?.board_keep_days) && cfg.board_keep_days > 0 ? cfg.board_keep_days : 0; // 설정 없으면 기간 이관 없음(레거시)
+	const staleDays = Number.isInteger(cfg?.board_paused_stale_days) ? cfg.board_paused_stale_days : 0;
+	const keepN = Number.isInteger(cfg?.board_keep) && cfg.board_keep > 0 ? cfg.board_keep : BOARD_KEEP;
+	// 1) 쉬는 중이 오래 된 작업은 즉시 dropped 로 옮겨 바로 이관
+	if (staleDays > 0) for (const t of b.tasks) {
+		if (t.state === "paused" && now - t.updated >= staleDays * 86_400_000) [t.state, t.closed, t.autoPruned] = ["dropped", now, true];
+	}
+	// 2) 닫힌 작업 중 기간·개수를 넘긴 것을 이관 대상으로 분리 (autoPruned 는 전이 직후 즉시 이관 — keepDays 를 더 기다리지 않음, P2-1)
+	const closed = b.tasks.filter((t) => !isOpen(t)).sort((x, y) => (y.closed ?? y.updated) - (x.closed ?? x.updated));
+	const move = closed.filter((t, i) => !!t.autoPruned || (keepDays > 0 && now - (t.closed ?? t.updated) >= keepDays * 86_400_000) || i >= keepN);
+	if (move.length) b.tasks = b.tasks.filter((t) => !move.includes(t));
+	return move;
 }
 function writeAtomic(file: string, text: string) {
 	const tmp = `${file}.${process.pid}.tmp`;
@@ -1541,10 +1695,91 @@ export function loadBoard(): Board {
 	} catch {}
 	return emptyBoard();
 }
-/** 작업판 파일 셋 (상태 board.json, 브라우저가 다시 읽는 board.data.js, 여는 board.html). 여는 파일의 경로를 돌려준다 */
+/** 작업판 파일 셋 (상태 board.json, 브라우저가 다시 읽는 board.data.js, 여는 board.html). 여는 파일의 경로를 돌려준다.
+ *  P2-1: 이관 대상이 있을 때만 board-archive.json 을 읽고 id 기준 dedup 후 함께 쓴다 */
+// P2-1: 아카이브는 최신 것부터 최대 2000 건만 남긴다 (초과분은 맨 앞=가장 오래된 것부터 버려짐)
+function mergeArchive(existing: Task[], moved: Task[]): Task[] {
+	const newIds = new Set(moved.map((t) => t.id));
+	const all = [...existing.filter((x) => !newIds.has(x.id)), ...moved];
+	if (all.length > 2000) console.error(`[modes] board-archive: ${all.length}건 중 오래된 ${all.length - 2000}건을 잘라냄 (상한 2000)`);
+	return all.slice(-2000);
+}
+/** 보관 파일 읽기. 파싱 실패(손상)나 tasks 가 배열이 아니면 손상으로 보고 원본을 board-archive.json.bad-<시각> 으로 옮긴다. 원본을 옮기지 못하면 null (call 가 덮어쓰면 유실하므로 쓰지 말 것) */
+function readArchiveLocal(): Task[] | null {
+	const f = boardFile("board-archive.json");
+	try {
+		const x = JSON.parse(readFileSync(f, "utf8"));
+		if (!Array.isArray(x?.tasks)) throw new Error("보관 파일 모양이 아님 (tasks 가 배열 아님)");
+		return x.tasks;
+	} catch (e) {
+		try {
+			if (existsSync(f)) {
+				renameSync(f, `${f}.bad-${Date.now()}`);
+				console.error(`[modes] board-archive.json 손상, 원본을 ${f}.bad-<시각> 으로 남기고 빈 목록으로 이어갑니다: ${(e as Error).message}`);
+			}
+			return [];
+		} catch (e2) {
+			// 이름을 바꾸지 못하면 아래 덮어쓰기가 원본을 삼킨다. 쓰지 말고 null 을 돌려 유실을 막는다
+			console.error(`[modes] board-archive.json 손상 원본을 남기지 못해 기존 파일을 보존합니다 (${f} → .bad-<시각>): ${(e as Error).message} / ${(e2 as Error).message}`);
+			return null;
+		}
+	}
+}
+/** 이관된 작업을 로컬 아카이브(board-archive.json)에 id 기준 dedup 후 기록 (P2-1). 기존 보관이 손상됐고 옮겨 둘 수도 없으면(=null) 덮어쓰지 않고 false (call 가 board 를 함께 쓰면 안 됨) */
+export function writeArchiveLocal(moved: Task[]): boolean {
+	if (!moved.length) return true;
+	const existing = readArchiveLocal();
+	if (existing === null) {
+		console.error(`[modes] board-archive.json 을 읽고 옮겨 둘 수 없어 기존 파일을 그대로 둡니다 (이번 이관 ${moved.length}건은 기록되지 않음)`);
+		return false;
+	}
+	writeAtomic(boardFile("board-archive.json"), `${JSON.stringify({ v: 2, tasks: mergeArchive(existing, moved) }, null, 1)}\n`);
+	return true;
+}
+/** 원격(노트북) 보관 파일 읽기. 없는 것(ENOENT)만 빈 목록으로 잇고, 손상(파싱·모양)은 덮어쓰기 전에 원본을 board-archive.json.bad-<시각> 으로 남긴다.
+ *  그 밖의 오류(중계 연결 등)는 삼키지 않고 올려 새 보관으로 기존 보관을 덮어쓰지 않게 막는다 (P2-1 유실 방지) */
+async function readArchiveRemote(wd: WorkDir, now = Date.now()): Promise<Task[]> {
+	const f = boardPath(wd, "board-archive.json");
+	let raw: Buffer | null;
+	try {
+		raw = await readTarget({ abs: f, remote: true });
+	} catch (e) {
+		if ((e as any)?.code === "ENOENT") return [];
+		throw e;
+	}
+	if (!raw) return [];
+	try {
+		const x = JSON.parse(raw.toString("utf8"));
+		if (!Array.isArray(x?.tasks)) throw new Error("보관 파일 모양이 아님");
+		return x.tasks;
+	} catch (e) {
+		// 원본을 먼저 옆으로 옮긴 뒤(가능하면 사본) 빈 목록으로 이어간다. 남기지 못하면 덮어쓰지 않는다
+		const r = await runHere(`mv -- ${shq(f)} ${shq(`${f}.bad-${now}`)}`, wd, 10000);
+		if (r.code !== 0) throw new Error(`손상된 노트북 보관 파일을 남기지 못했습니다 (덮어쓰지 않음): ${r.out.slice(-200)}`);
+		console.error(`[modes] 원격 board-archive.json 손상, 원본을 ${f}.bad-${now} 으로 남기고 빈 목록으로 이어갑니다: ${(e as Error).message}`);
+		return [];
+	}
+}
+/** 이관된 작업을 작업판과 같은 곳의 board-archive.json 에 id 기준 dedup 후 기록 (P2-1). 원격 작업판이면 원격 폴더에 쓴다. 기록하지 못하면 예외 (부른 쪽이 작업판에서 지우지 않게) */
+export async function writeArchive(moved: Task[], wd: WorkDir = workDir()) {
+	if (!moved.length) return;
+	if (!wd.remote) {
+		if (!writeArchiveLocal(moved)) throw new Error(`board-archive.json 이 손상됐어 작업 ${moved.length}건을 옮겨 담지 못했습니다`);
+		return;
+	}
+	const existing = await readArchiveRemote(wd);
+	await writeTarget({ abs: boardPath(wd, "board-archive.json"), remote: true }, Buffer.from(`${JSON.stringify({ v: 2, tasks: mergeArchive(existing, moved) }, null, 1)}\n`, "utf8"));
+}
 export function saveBoard(b: Board, now = Date.now()): string {
 	if (process.env.PI_SUBAGENT === "1") return "";
-	pruneBoard(b);
+	// /todo prune 은 b.keepDays=0 을 달고 editBoardHere 를 부른다: 이 표시가 있으면 자동 prune 기준을 끄고,
+	//  fn 이 수동 기준 pruneBoard 로 옮긴 작업은 saveBoard 에서 유실되지 않게 여기서 다시 아카이브에 기록한다 (P2-1).
+	//  표시는 읽은 뒤 지운다 — board.json 에 영구 저장되면 이후 자동 prune 이 계속 꺼진다
+	const manual = (b as any).keepDays === 0;
+	if (manual) delete (b as any).keepDays;
+	const moved = pruneBoard(b, now, manual ? {} : userConfig());
+	// 아카이브에 옮겨 담은 뒤에 board 를 쓴다. 보관이 손상됐고 옮겨 둘 수도 없으면(board.json 까지 씌어 작업이 완전히 사라짐) 쓰지 않고 막는다
+	if (moved.length && !writeArchiveLocal(moved)) throw new Error(`board-archive.json 이 손상됐어 작업 ${moved.length}건을 옮겨 담지 못했습니다 (board.json 을 덮어쓰지 않음)`);
 	b.updated = now;
 	mkdirSync(todoDir(), { recursive: true });
 	writeAtomic(boardFile(), `${JSON.stringify(b, null, 1)}\n`);
@@ -1597,13 +1832,18 @@ export async function loadBoardHere(wd: WorkDir = workDir()): Promise<Board> {
 export async function saveBoardHere(b: Board, now = Date.now(), wd: WorkDir = workDir()): Promise<string> {
 	if (process.env.PI_SUBAGENT === "1") return "";
 	if (!wd.remote) return saveBoard(b, now);
-	pruneBoard(b);
+	const manual = (b as any).keepDays === 0; // 수동 prune(prune 명령) 표시 — 지운 뒤 저장하므로 board.json 에 남지 않음
+	if (manual) delete (b as any).keepDays;
+	const moved = pruneBoard(b, now, manual ? {} : userConfig());
 	b.updated = now;
-	const files: Record<string, string> = {
-		"board.json": `${JSON.stringify(b, null, 1)}\n`,
-		"board.data.js": boardDataJs(b),
-		"board.html": boardHtml(b, "board.data.js"),
-	};
+	// P2-1: 이관 대상이 있을 때만 원격 아카이브를 읽어 id 기준 dedup 후 함께 원자 교체한다. 손상되면 원본을 .bad-<시각> 으로 남긴다.
+	//  아카이브를 맨 먼저 교체한다 — 뒤(board.json) 교체에서 실패해도 board 에서 지운 작업이 archive 에 없어 유실되지 않음
+	const archive = moved.length ? `${JSON.stringify({ v: 2, tasks: mergeArchive(await readArchiveRemote(wd, now), moved) }, null, 1)}\n` : null;
+	const files: Record<string, string> = {};
+	if (archive) files["board-archive.json"] = archive;
+	files["board.json"] = `${JSON.stringify(b, null, 1)}\n`;
+	files["board.data.js"] = boardDataJs(b);
+	files["board.html"] = boardHtml(b, "board.data.js");
 	// 폴더와 올린 파일은 보이는 인자로 (경로를 바꿔 실행하는 시험용 노트북에서도 같게). 작업판이 커져도 명령은 짧음
 	const dir = boardPath(wd, "").replace(/\/+$/, "");
 	const up = nbUpload(wd);
@@ -1698,7 +1938,8 @@ const BOX: Record<TodoStatus, string> = { todo: "[ ]", doing: "[~]", done: "[x]"
 const BOX_NOTE = "\n[x] 는 끝난 단계, [~] 는 하던 단계입니다. ";
 const boxLines = (t: { items: TodoItem[] }, max = TODO_MAX, width = 120) => {
 	const no = todoNumbers(t.items);
-	return t.items.slice(0, max).map((it, i) => `${"  ".repeat(it.level)}${no[i]}. ${BOX[it.status]} ${cut(it.text, width)}`).join("\n");
+	// P1-1: [id:...] 태그는 cut() 바깥 제목 끝에 붙여 잘림을 막고, readTodo 가 stripMarks 전에 먼저 떼어 왕복이 무오염
+	return t.items.slice(0, max).map((it, i) => `${"  ".repeat(it.level)}${no[i]}. ${BOX[it.status]} ${cut(it.text, width)}${it.id ? ` [id:${it.id}]` : ""}`).join("\n");
 };
 const howToFix = (t: Task) => {
 	const n = t.source === "plan" ? t.items.filter((it) => it.level === 0).length : 0;
@@ -1933,6 +2174,16 @@ details.task>summary::-webkit-details-marker{display:none}details.task>summary:b
     }).join("");
     return '<details class=removed><summary>뺀 단계 ' + rm.length + "개 · 쓴 시간 " + (u.known ? dur(u.ms) : "?") + "</summary><div class=rlist>" + rows + "</div></details>";
   }
+  // P2-2: 뜻있는 계획 재편·통폐합 이력은 removed 와 따로 접어 보여 준다
+  function planHistoryHtml(t) {
+    var ph = t.planHistory || [];
+    if (!ph.length) return "";
+    var rows = ph.map(function (e) {
+      var dd = (e.dropped || []).map(function (r) { return '<span class=rtx><del>' + esc(r.text) + '</del></span>'; }).join("");
+      return '<div class=rrow><span class=rwhy>' + (e.kind === "merge" ? "통폐합" : "재편") + '</span><span class=rtx>' + e.fromCount + '건 → ' + e.toCount + '건 ' + when(e.at) + ' ' + dd + '</span></div>';
+    }).join("");
+    return '<details class=removed><summary>계획 변경 이력 ' + ph.length + '건</summary><div class=rlist>' + rows + '</div></details>';
+  }
   function card(t) {
     var s = sum(t.items || []), op = openMap[t.id] !== undefined ? openMap[t.id] : tab === "open";
     var rmStarts = (t.removed || []).map(function (x) { return x.started; }).filter(function (x) { return x !== null && x !== undefined; });
@@ -1940,10 +2191,10 @@ details.task>summary::-webkit-details-marker{display:none}details.task>summary:b
     var cardStart = allStarts.length ? Math.min.apply(null, allStarts) : null;
     var end = t.state === "dropped" ? "폐기 " + when(t.closed) : t.state === "done" ? when(s.ended || t.closed) : t.stopped ? "요청 끝 " + when(t.stopped) : t.state === "paused" ? "쉬는 중" : "진행 중";
     var took = cardStart ? dur((t.state === "doing" && !t.stopped ? Date.now() : s.ended || t.closed || t.stopped || t.updated) - cardStart) : "—";
-    return '<details class="task st-' + t.state + '" data-id="' + t.id + '"' + (op ? " open" : "") + "><summary><span class=tno>#" + t.no + "</span><span class=ttl>" + esc(t.request || "(요청 글 없음)") +
+    return '<details class="task st-' + t.state + '" data-id="' + t.id + '"' + (op ? " open" : "") + "><summary><span class=tno>#" + t.no + "</span><span class=ttl>" + esc(t.title || t.request || "(요청 글 없음)") +
       "</span>" + (t.range ? '<span class="bd">범위 ' + t.range.from + "~" + t.range.to + "단계</span>" : "") + badge(t, s) + '<span class=prog><i style="width:' + s.pct + '%"></i></span><span class=cnt>' + s.done + "/" + s.total + "</span><span class=up data-u=" + t.updated + ">" + ago(t.updated) + "</span></summary>" +
       '<div class=body><div class=grid><div><b>시작</b>' + when(cardStart || t.created) + "</div><div><b>끝</b>" + end + "</div><div><b>걸린 시간</b>" + took + "</div><div><b>마지막 갱신</b>" + when(t.updated) +
-      "</div><div><b>목록</b>" + (t.source === "plan" ? "승인한 계획" : "pi 가 만든 목록") + "</div></div>" + cmds(t) + steps(t) + removedHtml(t) + "</div></details>";
+      "</div><div><b>목록</b>" + (t.source === "plan" ? "승인한 계획" : "pi 가 만든 목록") + "</div></div>" + cmds(t) + steps(t) + removedHtml(t) + planHistoryHtml(t) + "</div></details>";
   }
   function render() {
     var tasks = (data && data.tasks) || [], open = tasks.filter(opened), closed = tasks.filter(function (t) { return !opened(t); });
@@ -2058,6 +2309,7 @@ export default function (pi: ExtensionAPI) {
 	let autoOpened = false;
 	let sinceTodo = 0; // 목록을 고친 뒤 쓰인 다른 도구 수 (todoNudge, 쓰기·실행 막기). 요청이 시작될 때 다시 셈
 	let workSince = 0; // 목록을 고친 뒤 쓰인 쓰기·실행 도구 수 (요청 끝 되돌리기)
+	let workGateSince = 0; // 목록을 고친 뒤 쓰인 쓰기·실행 도구 수 (임계 도달 때만 재촉. nudge 중복·읽기 도구 과잉 차단 방지, P0-3)
 	let listTouched = false; // 사용자의 이번 요청에서 목록을 고쳤거나, 승인·이어서로 그 목록을 진행함 (이 요청이 그 목록의 일인지)
 	let bounced = false; // 사용자의 이번 요청에서 표시를 맞추게 돌려보냄 (요청마다 한 번)
 	let lastEnd = ""; // 이번 요청이 어떻게 끝났는지 (stop: 끝까지 쓴 답)
@@ -2070,12 +2322,28 @@ export default function (pi: ExtensionAPI) {
 	let gateNotice = ""; // 요청 끝의 리뷰 대기 알림은 관문 상태마다 한 번
 	const sameEditByPath = new Map<string, number>(); // 사용자 요청마다 같은 글 edit 를 경로별로 센다
 	const todoEnforce = () => process.env.PI_SUBAGENT !== "1" && userConfig().todo_enforce !== false;
-	const todoConfirm = () => process.env.PI_SUBAGENT !== "1" && userConfig().todo_confirm !== false;
+	// P0-3: todo_confirm 세분화 — boolean | "create" | "change" (기본 true). PI_TODO_CONFIRM=0|false|off|no 면 세션 단위로 꺼짐
+	const confirmMode = (): true | false | "create" | "change" => {
+		if (/^(0|false|off|no)$/i.test(process.env.PI_TODO_CONFIRM || "")) return false;
+		const v = userConfig().todo_confirm;
+		if (v === "create" || v === "change") return v;
+		return v !== false;
+	};
+	const todoConfirm = (kind: "create" | "change") => {
+		if (process.env.PI_SUBAGENT === "1") return false;
+		const m = confirmMode();
+		return m === true || m === kind;
+	};
+	// P0-3: gate 임계치·방식 설정 (todo_nudge_at·todo_gate_at·todo_gate_mode. gate_at 이 0 이면 차단 끔)
+	//  이름에 Cfg 를 붙임: 위 단계 리뷰 관문의 gateAt(t, n, enabled) 과 헷갈리지 않게 (같은 이름이면 가려져 관문이 잘못 켜짐)
+	const nudgeAtCfg = () => (Number.isInteger(userConfig().todo_nudge_at) && (userConfig().todo_nudge_at as number) > 0 ? Number(userConfig().todo_nudge_at) : TODO_NUDGE_AT);
+	const gateAtCfg = () => (Number.isInteger(userConfig().todo_gate_at) && (userConfig().todo_gate_at as number) >= 0 ? Number(userConfig().todo_gate_at) : TODO_NUDGE_AGAIN);
+	const gateModeCfg = () => (userConfig().todo_gate_mode === "nudge" ? "nudge" : "block");
 	const reviewGateEnabled = () => userConfig().review_gate === true;
 	/** 이 pi 가 그 관문을 건 쪽인지: 막기·[리뷰 통과] 안내·요청 끝 알림은 그 pi 에서만 (리뷰하는 다른 pi 는 같은 작업판을 봐도 막지 않음) */
 	const gateMine = (t: Task | null | undefined) => !!t?.gate && (t.gate.holder ? t.gate.holder === kitKind() : reviewGateEnabled() || !!t.range);
 	const listUpdated = () => {
-		[sinceTodo, workSince, gateTries, gateOff, listTouched] = [0, 0, 0, false, true];
+		[sinceTodo, workSince, workGateSince, gateTries, gateOff, listTouched] = [0, 0, 0, 0, false, true];
 		detourTracker.reset();
 	};
 	/** 파일을 바꾸거나 실행하는 도구인지 (읽기만 하는 명령은 아님) */
@@ -2127,15 +2395,18 @@ export default function (pi: ExtensionAPI) {
 			.sort((a, b) => b.updated - a.updated)[0] || null;
 	const todoFile = () => boardPath(workDir(), "board.html");
 	/** 작업판을 고치고 입력창 위 목록을 다시 그림 (쓰지 못하면 한 번 알림) */
-	const edit = async (ctx: any, fn: (b: Board) => boolean | void | Promise<boolean | void>) => {
+	const edit = async (ctx: any, fn: (b: Board) => boolean | void | Promise<boolean | void>): Promise<boolean> => {
+		let ok = true;
 		try {
 			await editBoardHere(fn);
 			saveWarned = false;
 		} catch (e) {
+			ok = false;
 			if (!saveWarned) ctx?.ui?.notify?.(`작업판 파일을 쓰지 못했습니다: ${(e as Error).message}`, "warning");
 			saveWarned = true;
 		}
 		showSteps(ctx);
+		return ok;
 	};
 	let lastWhereKey = "";
 	let lastCtx: any = null;
@@ -2245,6 +2516,7 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 			const t = addTask(b, s, now);
+			t.sessionId ||= ctx?.sessionManager?.getSessionId?.() || SESSION; // P1-3: 같은 세션의 후속 수정 라운드를 되찾아 붙이는 기준
 			[curId, curSince] = [t.id, now];
 		});
 		// 내 설정 "todo_open": true 면 새 작업이 생길 때 (세션에 한 번) 작업판을 연다 (화면이 있으면 브라우저 창, code-server 터미널에서는 편집기 탭).
@@ -2262,6 +2534,8 @@ export default function (pi: ExtensionAPI) {
 			const t = curId ? b.tasks.find((x) => x.id === curId) : undefined;
 			if (!t) return false;
 			found = true;
+			t.sessionId ||= ctx?.sessionManager?.getSessionId?.() || SESSION; // P1-3
+			if (t.manual && (s as Task).rounds) delete t.manual; // 수동 완료 작업에 라운드를 병합할 때는 그대로 재오픈 (resumeTask 와 같게)
 			putTask(t, s, Date.now());
 			if (alias.length) [t.alias, t.lastTop] = [[...new Set([...(t.alias || []), ...alias.map(textKey)])].slice(-60), alias.map(textKey)];
 			t.by = kitKind();
@@ -2414,14 +2688,14 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		// 목록을 오래 고치지 않으면 쓰기·실행을 막음 (읽기는 그대로). 알림은 무시할 수 있어 (2026-11-06)
-		if (mode !== "plan" && sinceTodo >= TODO_NUDGE_AGAIN && !todoInAnswer && !gateOff && !todoConfirmSkip && changesThings(tool, input)) {
+		if (mode !== "plan" && !todoInAnswer && !gateOff && !todoConfirmSkip && changesThings(tool, input) && gateModeCfg() === "block" && gateAtCfg() > 0 && workGateSince >= gateAtCfg()) {
 			const t = cur();
 			if (t?.items.length && isOpen(t) && !todoSummary(t).all && todoEnforce()) {
 				if (gateSeq !== answerSeq) {
 					gateSeq = answerSeq;
 					gateTries++;
 				}
-				if (gateTries <= TODO_GATE_TRIES) return { block: true, reason: todoGateText(t, sinceTodo) };
+				if (gateTries <= TODO_GATE_TRIES) return { block: true, reason: todoGateText(t, workGateSince) };
 				gateOff = true;
 				ctx.ui?.notify?.(`pi 가 할 일 목록을 고치지 않아 ${TODO_GATE_TRIES}번 막은 뒤 이 요청 동안은 막지 않습니다 (끄기: /hooks off todo)`, "warning");
 			}
@@ -2466,11 +2740,15 @@ export default function (pi: ExtensionAPI) {
 		// 승인한 계획의 목록에도 (2026-11-04 실제 Copilot: "[N단계 완료]" 는 마지막 답에 한꺼번에 적어 진행 중에는 0/8 그대로)
 		const t = cur();
 		if (event.toolName === "todo" || todoConfirmSkip || review?.phase === "running" || !t?.items.length || !isOpen(t) || todoSummary(t).all || mode === "plan") return;
-		sinceTodo++;
-		if (changesThings(String(event.toolName || ""), event.input)) workSince++;
-		if (sinceTodo !== TODO_NUDGE_AT && sinceTodo !== TODO_NUDGE_AGAIN) return;
+		if (!changesThings(String(event.toolName || ""), event.input)) return; // 읽기 도구는 카운트·nudge 모두 생략 (P0-3)
+		workSince++;
+		workGateSince++;
+		const nA = nudgeAtCfg(), gA = gateAtCfg();
+		if (workGateSince !== nA && (gA <= 0 || workGateSince !== gA)) return;
 		const plan = t.source === "plan" ? t.items.filter((it) => it.level === 0).length : 0;
-		return { content: [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: todoNudge(todoSummary(t).current, plan, sinceTodo === TODO_NUDGE_AGAIN && todoEnforce()) }] };
+		// 임계치에 도달한 바로 그 1회에만 붙임 (이후 읽기 도구에 중복 부착 없음). "nudge" 모드에서는 "막힙니다" 거짓 경고를 넘김
+		const willBlockNext = workGateSince === gA && gA > 0 && gateModeCfg() === "block" && todoEnforce();
+		return { content: [...(Array.isArray(event.content) ? event.content : []), { type: "text", text: todoNudge(todoSummary(t).current, plan, willBlockNext) }] };
 	});
 
 	// 요약(compaction) 뒤: 지금 작업이 끝나지 않았으면 다음 사용자 요청이나 (넘쳐서 요약한 뒤 다시 하는 요청이면) 다음 도구 결과에 한 번 붙임
@@ -2697,7 +2975,7 @@ export default function (pi: ExtensionAPI) {
 				if (!x) return false;
 				x.stopped = null;
 			});
-		sinceTodo = 0;
+		[sinceTodo, workGateSince] = [0, 0];
 		detourTracker.reset();
 		lastText = "";
 		fresh = null; // '새 대화로 진행' 을 고른 뒤 /plan --new 대신 다른 요청을 보냄: 없던 일로
@@ -2864,7 +3142,7 @@ export default function (pi: ExtensionAPI) {
 				if (found.length < 2) return;
 				// 진행하던 목록이 있으면 (계획을 다듬음) 이어 붙인 모양을 미리 보고, 단계 수가 바뀌는 것을 묻는 창에 적음
 				const w = todoWhere();
-				const meta = { project: w.project, cwd: w.cwd, remote: w.remote, request: planReq || lastReq };
+				const meta = { project: w.project, cwd: w.cwd, remote: w.remote, request: planReq || lastReq, title: userConfig().todo_title_sanitize !== false ? cut(cleanRequestTitle(planReq || lastReq), 30) : undefined }; // P1-2: 계획 경로는 planReq 기준 + cleanRequestTitle (설계 271)
 				const oldN = old ? old.items.filter((it) => it.level === 0).length : 0;
 				let kids = planKids(src, found);
 				const nKids = kids.reduce((a, k) => a + k.length, 0);
@@ -3096,7 +3374,28 @@ export default function (pi: ExtensionAPI) {
 			"지금 작업의 목록만 고친다: 쉬는 중인 다른 작업(#N)은 사용자가 /todo 이어서 N [범위] [덧붙일 말] · /todo 완료 N · /todo 폐기 N 으로 바꾸니, 그 일을 부탁받으면 이 명령을 알려 준다",
 		promptSnippet: "여러 단계 작업의 할 일 목록(단계·하위 단계와 진행 상태)을 만들고 고치기",
 		promptGuidelines: [TODO_GUIDE],
-		parameters: Type.Object({ text: Type.String({ description: "할 일 목록 전체 ('- [ ] …' 한 줄에 하나, 하위 단계는 두 칸 들여 씀)" }) }),
+		// 우선순위 patch > items > text. text 는 하위 호환 (기존 호출 100% 그대로 동작)
+		parameters: Type.Object({
+			taskTitle: Type.Optional(Type.String({ description: "작업판 표시용 30자 이내 작업 제목(request 원본은 별도 보존)" })),
+			items: Type.Optional(Type.Array(Type.Object({
+				id: Type.String({ minLength: 1, maxLength: 32, description: "안정 식별자(예: s1, s2, s2.1). 이후 갱신 시 유지" }),
+				title: Type.String({ minLength: 1, description: "20자 안팎 동사형 불변 제목(라벨·진행 메모 금지)" }),
+				status: Type.Union([Type.Literal("todo"), Type.Literal("doing"), Type.Literal("done")]),
+				parent: Type.Optional(Type.String({ description: "상위 항목 id(생략 시 level 0)" })),
+				note: Type.Optional(Type.String({ description: "진행 메모·시험 결과 1줄(제목 대신 여기에 기록)" })),
+				files: Type.Optional(Type.Array(Type.String(), { maxItems: 8 })),
+				acceptance: Type.Optional(Type.String({ description: "완료 기준 1줄" })),
+			}, { additionalProperties: false }), { maxItems: 60 })),
+			patch: Type.Optional(Type.Array(Type.Object({
+				id: Type.String({ minLength: 1 }),
+				status: Type.Optional(Type.Union([Type.Literal("todo"), Type.Literal("doing"), Type.Literal("done")])),
+				note: Type.Optional(Type.String()),
+				title: Type.Optional(Type.String()),
+			}, { additionalProperties: false }), { maxItems: 20 })),
+			text: Type.Optional(Type.String({ description: "하위 호환용 Markdown 목록('- [ ] ...')" })),
+			replan: Type.Optional(Type.Boolean({ description: "true 면 단계 재편·통폐합으로 기록(removed 대신 planHistory)" })),
+			continueTaskNo: Type.Optional(Type.Integer({ minimum: 1 })),
+		}),
 		async execute(_id: string, params: any, _signal: AbortSignal | undefined, _onUpdate: unknown, ctx: any) {
 			const reply = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
 			// 계획 모드에서는 목록을 바꾸지 않음 (2026-11-04: 진행하던 8단계 계획을 다듬는 동안 모델이 '끝난 두 단계 + 계획 보완' 3줄을 보내면
@@ -3104,13 +3403,50 @@ export default function (pi: ExtensionAPI) {
 			if (mode === "plan") return reply(TODO_PLAN_MODE);
 			// 이번 요청에서 '등록하지 않음'을 고르면 작업판을 고치지 않고 같은 글만 돌려준다
 			if (todoConfirmSkip) return reply(todoSkipText);
-			const read = readTodo(params?.text);
-			let lines = read.lines;
+			// P1-1 구조화 입력 (우선순위 patch > items > text, text 는 하위 호환). 글은 보낸 그대로 저장하고, P1-2 규칙 정제는 화면(todoWidget)과 작업 제목에만
+			const sanOn = userConfig().todo_title_sanitize !== false;
+			let read: TodoRead = { lines: [], skipped: [], over: 0, marks: 0 };
+			let lines: TodoLine[];
+			if (Array.isArray(params?.patch) && params.patch.length) {
+				const t = cur();
+				if (!t) return reply("바꿀 목록이 없습니다. 먼저 items 나 text 로 목록을 만들어 주세요.");
+				const hit = params.patch.filter((p: any) => t.items.some((x) => x.id && x.id === String(p?.id)));
+				if (!hit.length) return reply(`patch 의 id 가 지금 작업 #${t.no} 의 항목에 하나도 없습니다 (id: ${params.patch.map((p: any) => String(p?.id ?? "?")).join(", ")})`);
+				lines = normalizeStructuredTodo((() => { const lastAt = []; return t.items.map((x) => { const p = hit.find((q: any) => String(q?.id) === x.id); const o: any = { id: x.id, title: p?.title ?? x.text, status: p?.status || x.status, note: p?.note || x.note, files: x.files, acceptance: x.acceptance }; if (x.level > 0) o.parent = lastAt[x.level - 1]; lastAt[x.level] = String(x.id); return o; }); })()).lines || [];
+				read = { lines, skipped: [], over: 0, marks: 0 };
+			} else if (Array.isArray(params?.items) && params.items.length) {
+				const r = normalizeStructuredTodo(params.items);
+				if (r.errors?.length) return reply(`할 일 목록을 읽지 못했습니다: ${r.errors.join(" / ")}`);
+				lines = (r.lines || []).map((l) => ({ ...l, ...(read.marks ? {} : {}) }));
+				read = { lines, skipped: [], over: 0, marks: 0 };
+				// items 의 note·files·acceptance 는 normalizeStructuredTodo 가 이미 옮겨 담음
+			} else {
+				read = readTodo(params?.text);
+				lines = read.lines;
+			}
 			if (!lines.length) return reply(TODO_HELP);
 			await syncBoard(ctx);
 			const w = todoWhere();
 			const t0 = cur();
-			const prev = here(t0) ? t0 : null;
+			let prev = here(t0) ? t0 : null;
+			// P1-3 후속 수정 라운드: 끝난 작업은 다음 요청에서 닫히지만(curId=null), 같은 폴더의 같은 세션(또는 continueTaskNo 로 지정한) 목록이 오면 되찾아 같은 작업에 이어 붙인다
+			let roundMerged = false;
+			if (!prev) {
+				const rm = userConfig().todo_round_merge || "explicit";
+				// rm==="off" 이면 continueTaskNo 가 있어도 병합하지 않는다 (설계 297)
+				if (rm !== "off" && (params?.continueTaskNo || rm === "session")) {
+					const mergeMs = (Number(userConfig().todo_round_merge_minutes) || 30) * 60_000;
+					const now0 = Date.now();
+					const cands = activeBoard().tasks.filter((t) => sameWhere(t, w) && t.state === "done" && (params?.continueTaskNo
+						? t.no === params.continueTaskNo
+						: rm === "session" && !!t.sessionId && t.sessionId === (ctx?.sessionManager?.getSessionId?.() || SESSION) && t.closed != null && now0 - t.closed <= mergeMs));
+					const p0 = cands.sort((a, b) => (b.closed ?? 0) - (a.closed ?? 0))[0] || null;
+					if (p0) {
+						roundMerged = true;
+						[prev, curId, curSince] = [p0, p0.id, now0];
+					}
+				}
+			}
 			if (prev?.gate?.state === "wait" && gateMine(prev)) return reply("리뷰 대기 중입니다. 목록을 바꾸지 말고 멈추세요.");
 			const open = !!prev && isOpen(prev) && !todoSummary(prev).all;
 			// 사용자가 새 요청을 보내기 전 (계획을 승인하거나 /todo 이어서 한 그 요청 안)
@@ -3129,11 +3465,26 @@ export default function (pi: ExtensionAPI) {
 				alias = lines.filter((l) => l.level === 0).map((l) => l.text);
 				lines = fit;
 			}
-			const meta = { project: w.project, cwd: w.cwd, remote: w.remote, request: lastReq };
+			const meta = { project: w.project, cwd: w.cwd, remote: w.remote, request: lastReq, title: params?.taskTitle ? String(params.taskTitle).slice(0, 30) : sanOn ? cut(cleanRequestTitle(lastReq), 30) : undefined };
 			const newlyRemoved: RemovedStep[] = [];
-			const next = mergeTodo(prev, lines, Date.now(), { ...meta, source: prev?.source === "plan" ? "plan" : "todo" }, { sameTask: !!prev && (!!prev.range || sameReq), range: prev?.range, outRemoved: newlyRemoved });
+			// 라운드 병합: 1차 완료 항목은 그대로 앞에 두고 새 라운드 항목을 뒤에 붙인다 (id 충돌 시 r<rounds>- 접두사). 1차 항목이 dropped 로 빠지지 않는다.
+			let mergeLines = lines;
+			if (roundMerged && prev) {
+				const rounds = (prev.rounds || 1) + 1;
+				const oldIds = new Set(prev.items.flatMap((x) => (x.id ? [x.id] : [])));
+				const kept = prev.items.map((it) => ({ level: it.level, text: it.text, status: it.status, ...(it.id ? { id: it.id } : {}), ...(it.note ? { note: it.note } : {}), ...(it.files?.length ? { files: it.files } : {}), ...(it.acceptance ? { acceptance: it.acceptance } : {}) }) as TodoLine);
+				const bumped = lines.map((l) => ({ ...l, ...(l.id && oldIds.has(l.id) ? { id: `r${rounds}-${l.id}` } : {}) }));
+				mergeLines = [...kept, ...bumped];
+			}
+			const next = mergeTodo(prev, mergeLines, Date.now(), { ...meta, source: prev?.source === "plan" ? "plan" : "todo" }, { sameTask: (!!prev && (!!prev.range || sameReq)) || roundMerged, replan: params?.replan === true, range: prev?.range, outRemoved: newlyRemoved });
+			if (roundMerged && prev) (next as Task).rounds = (prev.rounds || 1) + 1;
 			const topKeys = (s: TodoState) => s.items.filter((it) => it.level === 0).map((it) => textKey(it.text));
+			// P1-1: 최상위 항목은 id 우선 비교 — 같은 id 의 글·메모 다듬기는 단계 변경으로 세지 않는다 (오탐 확인창 방지)
+			const topIds = (s: TodoState) => s.items.filter((it) => it.level === 0).map((it) => it.id);
 			const topDiff = (() => {
+				const aAll = prev ? prev.items.filter((it) => it.level === 0) : [];
+				const bAll = next.items.filter((it) => it.level === 0);
+				if (aAll.length === bAll.length && aAll.length && aAll.every((it, i) => it.id && bAll[i].id && it.id === bAll[i].id!)) return null; // 같은 id 면 글이 바뀌어도 단계 변경 아님
 				const a = prev ? topKeys(prev) : [];
 				const b = topKeys(next);
 				if (a.length === b.length && a.every((x, i) => x === b[i])) return null;
@@ -3160,10 +3511,10 @@ export default function (pi: ExtensionAPI) {
 			//  같은 요청 안이면 같은 작업을 바꿔 씀 (막 끝낸 목록에 단계를 더하면 그 작업을 다시 엶. 끝난 작업은 다음 요청 때 지금 작업에서 빠짐)
 			let taskResult: { paused: Task | null; note: string } = { paused: null, note: "" };
 			let mixed = false;
-			let sameTask = !!prev && (!!prev.range || sameReq || (next.updates > 1 && keeps));
+			let sameTask = !!prev && (!!prev.range || sameReq || roundMerged || (next.updates > 1 && keeps));
 			// 새 작업 등록을 확인하는 창 (todo_confirm 설정이 켜져 있고 화면이 있을 때)
 			const willCreate = !sameTask && !plan;
-			if (willCreate && todoConfirm() && ctx.hasUI && !askedTodoConfirm) {
+			if (willCreate && todoConfirm("create") && ctx.hasUI && !askedTodoConfirm) {
 				askedTodoConfirm = true;
 				const topLines = lines.filter((l) => l.level === 0);
 				const topItems = topLines.slice(0, 6).map((l) => `- ${l.text}`).join("\n");
@@ -3204,8 +3555,8 @@ export default function (pi: ExtensionAPI) {
 				// a) 등록 선택 시 아래 newTask 로직이 이어진다
 			}
 			// 맨 위(level 0) 단계 글이 바뀌면 사용자에게 확인 (진행 표시·하위 단계만 바뀌면 묻지 않음)
-			const willChangeSteps = sameTask && topDiff && !plan;
-			if (willChangeSteps && todoConfirm() && ctx.hasUI && !askedTodoConfirm) {
+			const willChangeSteps = sameTask && topDiff && !plan && !roundMerged;
+			if (willChangeSteps && todoConfirm("change") && ctx.hasUI && !askedTodoConfirm) {
 				askedTodoConfirm = true;
 				const titleLines = [
 					prev?.by && prev.by !== kitKind() ? "(다른 키트가 진행하던 작업)" : "",
@@ -3232,7 +3583,7 @@ export default function (pi: ExtensionAPI) {
 			else {
 				// 앞 작업의 단계를 섞어 보냄: 글이 같은 단계가 있을 때만 (같은 요청이면 겹침이 없어도 next 가 같은 작업으로 이어져 updates > 1 이 됨)
 				mixed = !!prev && lines.some((l) => prev.items.some((o) => o.level === l.level && textKey(o.text) === textKey(l.text)));
-				taskResult = await newTask(ctx, mergeTodo(null, lines, Date.now(), { ...meta, source: "todo" }));
+				taskResult = await newTask(ctx, mergeTodo(null, promoteFirstTodo(lines), Date.now(), { ...meta, source: "todo" })); // P0-3: 전부 [ ] 로 온 신규 작업은 첫 leaf 만 doing 으로 승격
 			}
 			if (sameTask && gateStep > 0) {
 				await edit(ctx, (b) => {
@@ -3241,6 +3592,22 @@ export default function (pi: ExtensionAPI) {
 				});
 			}
 			listUpdated();
+			// P1-2 2단계(옵트인, todo_title_model): id 있는 구조화 항목만 비동기로 제목 다듬기 (도구 응답 지연 0ms, request·status·removed 무변경)
+			{
+				const titleModel = String(userConfig().todo_title_model || "");
+				const t2 = cur();
+				const withId = (t2?.items || []).filter((it) => it.id);
+				if (titleModel && withId.length) void refineTitles(titleModel, withId.map((it) => ({ id: it.id as string, text: it.text })), lastReq, ctx?.modelRegistry)
+					.then((r) => {
+						if (!r || !t2) return;
+						return edit(ctx, (b) => {
+							const x = b.tasks.find((y) => y.id === t2.id);
+							if (!x) return false;
+							if (r.taskTitle) x.title = r.taskTitle;
+							for (const it of x.items) if (it.id && r.titles?.[it.id] && withId.some((o) => o.id === it.id && o.text === it.text)) it.title = r.titles[it.id]; // 글(text)은 그대로
+						});
+					}).then(() => showSteps(ctx)).catch(() => {});
+			}
 			const s = todoSummary(cur());
 			const notes = todoNotes(read, sameTask ? prev : null, sameTask ? next : null, sameTask ? newlyRemoved : undefined);
 			const paused = taskResult.paused;
@@ -3258,7 +3625,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("todo", {
-		description: "작업판 (모든 작업): 진행 중 작업 · /todo 이어서 N · /todo 완료 N · /todo 폐기 N · /todo open 브라우저로 보기",
+		description: "작업판 (모든 작업): 진행 중 작업 · /todo 이어서 N · /todo 완료 N · /todo 폐기 N · /todo open 브라우저로 보기 · /todo prune [일수] [--paused] 보관 이관",
 		handler: async (args, ctx) => {
 			const [w0, n0, ...more] = String(args || "").trim().split(/\s+/);
 			const sub = (w0 || "").toLowerCase();
@@ -3278,6 +3645,33 @@ export default function (pi: ExtensionAPI) {
 				return ctx.ui.notify(`여기서는 브라우저를 열 수 없습니다. 이 파일을 브라우저로 여세요: ${file}`, "warning");
 			}
 			if (!(await syncBoard(ctx, true))) return;
+			// P2-1: /todo prune [일수] [--paused] — 일수 생략 시 board_keep_days. --paused 면 쉬는 중 작업도 그 일수(생략 시 1일) 이상 미갱신이면 즉시 dropped+이관
+			if (sub === "prune" || sub === "보관") {
+				const dayTok = [n0, ...more].find((x) => x && !x.startsWith("--")) || "";
+				const paused = [n0, ...more].includes("--paused");
+				let days = Number(userConfig().board_keep_days ?? 7);
+				if (dayTok) {
+					const d = Number(dayTok);
+					if (!Number.isInteger(d) || d < 1) return ctx.ui.notify(`보관 일수 '${dayTok}' 이 잘못되었습니다 (1 이상의 정수만). ${usage}`, "warning");
+					days = d;
+				}
+				const nowP = Date.now();
+				let movedN = 0;
+				const ok = await edit(ctx, async (b) => {
+					const moved = pruneBoard(b, nowP, { board_keep_days: days, board_paused_stale_days: paused ? (dayTok ? days : 1) : 0, board_keep: userConfig().board_keep });
+					movedN = moved.length;
+					// P2-1: 이 자리에서 작업판이 있는 곳(로컬·원격)의 board-archive.json 에 기록하고, edit() 저장 단계의 자동 prune 이 같은 작업을 한 번 더 옮기지 않게 표시한다
+					if (moved.length) { (b as any).keepDays = 0; await writeArchive(moved, workDir()); }
+					return moved.length ? undefined : false;
+				});
+				if (!ok) return ctx.ui.notify("작업을 보관하지 못해 작업판을 그대로 두었습니다. board-archive.json 과 그 폴더에 쓸 수 있는지 확인해 주세요", "warning");
+				return ctx.ui.notify(
+					movedN
+						? `종료 작업 ${movedN}건을 ${boardFile("board-archive.json")} (원격이면 그 폴더의 board-archive.json)으로 옮겼습니다. 되돌리려면 그 파일의 tasks 를 board.json 에 넣으세요`
+						: `이관할 작업이 없습니다 (종료 ${days}일 이상${paused ? `, 쉬는 중 ${dayTok ? days : 1}일 이상` : ""})`,
+					"info",
+				);
+			}
 			if (["이어서", "계속", "resume", "완료", "done", "폐기", "drop", "clear", "지우기"].includes(sub)) {
 				// clear·지우기: 지금 작업을 폐기 (2026-11-02.1 의 '목록 지우기')
 				const t = sub === "clear" || sub === "지우기" ? cur() : byNo();
@@ -3315,7 +3709,7 @@ export default function (pi: ExtensionAPI) {
 				const s = todoSummary(t);
 				const where = here(t) ? "" : ` · ${t.project}`;
 				const gate = t.gate ? ` · ${t.gate.state === "wait" ? "리뷰 대기" : t.gate.state === "fix" ? "리뷰에서 고칠 것" : "리뷰 통과"} (${t.gate.step}단계${t.gate.by ? ` · ${t.gate.by}` : ""})` : "";
-				return `${t.id === curId ? "▶" : " "} #${t.no} ${cut(t.request || "(요청 글 없음)", 40)} — ${t.source === "plan" ? "계획" : "할 일"} ${s.done}/${s.total} · ${t.id === curId ? "지금 작업" : t.state === "paused" ? "쉬는 중" : "하는 중"}${gate}${rangeLabel(t)}${removedLabel(t)}${where}`;
+				return `${t.id === curId ? "▶" : " "} #${t.no} ${cut(t.title || t.request || "(요청 글 없음)", 40)} — ${t.source === "plan" ? "계획" : "할 일"} ${s.done}/${s.total} · ${t.id === curId ? "지금 작업" : t.state === "paused" ? "쉬는 중" : "하는 중"}${gate}${rangeLabel(t)}${removedLabel(t)}${planHistoryLabel(t)}${where}`;
 			};
 			ctx.ui.notify(
 				open.length

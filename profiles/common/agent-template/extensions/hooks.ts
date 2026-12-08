@@ -94,7 +94,9 @@ function relSetting(s: unknown): string | null {
 }
 export function docCfg(v: any = readJson(userConfigFile())): DocCfg {
 	const lim = Number(v.doc_new_limit);
-	return { on: v.doc_rules !== false, index: relSetting(v.doc_index) || "docs/INDEX.md", limit: Number.isInteger(lim) && lim >= 0 ? lim : 2 };
+	// P0-1: PI_DOC_RULES=0|false|off|no 로 세션 단위끄기 (다른 프로그램이 띄운 세션에서 원본 bridge.json 병합 유지)
+	const envOff = /^(0|false|off|no)$/i.test(process.env.PI_DOC_RULES || "");
+	return { on: !envOff && v.doc_rules !== false, index: relSetting(v.doc_index) || "docs/INDEX.md", limit: Number.isInteger(lim) && lim >= 0 ? lim : 2 };
 }
 /** 계획서 폴더 (계획 모드에서 쓸 수 있는 곳, 작업 폴더 기준. 설정 "plan_dir", 기본 docs/plans) */
 export const planDirOf = (v: any = readJson(userConfigFile())) => relSetting(v.plan_dir) || "docs/plans";

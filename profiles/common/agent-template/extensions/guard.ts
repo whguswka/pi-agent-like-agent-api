@@ -23,13 +23,15 @@
  *   "guard_outside_writes": false           작업 폴더 밖 파일 쓰기는 묻지 않음
  *   "guard_readonly": ["~/work/app-prod"]   읽기 전용 폴더 (~ 는 명령을 실행하는 곳의 홈: jupyter 모드면 노트북 홈)
  *   "guard_protected": false                보호 경로는 묻지 않음
+ *   "guard_write_allow": ["~/work/reports"] 이 폴더 안의 파일 쓰기는 묻지 않음 (환경변수 PI_WRITE_ALLOW 와 합쳐짐. P0-2, 2026-12-05)
  */
 
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, posix, resolve, win32 } from "node:path";
+import { delimiter, dirname, join, posix, resolve, win32 } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { cleanPath, isPcAbsolute, windowsDrivePath } from "./lib/paths.ts";
+import { nbRun, shq } from "./lib/relay.ts";
 import { base, INTERP, parseShell, SHELLS, strip } from "./lib/shell.ts";
 
 type Rule = { label: string; re: RegExp };
@@ -395,6 +397,80 @@ export function outsidePath(path: string, wd: WorkDir): string | null {
 
 const workDir = (): WorkDir => (globalThis as any).__piWorkDir || { remote: false, cwd: process.cwd() };
 
+// ----------------------------------------------------------------------------------------------------------------------------------------
+// 쓰기 허용 목록 (guard_write_allow + PI_WRITE_ALLOW)과 세션 허용 — 2026-12-05 설계 P0-2
+//  허용 목록은 원본 경로와 realpath 정규화 본을 함께 넣어 심볼릭 링크 우회·오차를 막는다. 세션 허용은 세션이 새로 시작될 때 비워진다.
+//  원격 실경로는 캐시 없이 매번 노트북에 묻는다. 물을 수 없으면 ok=false(실경로 미확인) — 허용 목록·세션 허용으로 인정하지 않는다.
+let realWarned = false; // 중계 서버가 없으면 같은 경로를 계속 묻지 않듯, 경고를 매번 찍지 않음
+/** 논리 절대 경로의 실경로와 확인 여부 (P0-2 논리/실경로 이중 검사). 로컬은 realpathSync 로 항상 확인된다 (ok=true).
+ *  원격(노트북)은 노트북에서 realpath 를 매번 묻는다(캐시 없음 — 세션 안에 심볼릭 링크가 다시 지정돼도 바로 반영).
+ *  물을 수 없거나 실패하면 ok=false 로 논리 경로를 그대로 돌려준다 — '실경로 미확인'이라는 표시이고, 경고는 realWarned 로 한 번만 난다 */
+export async function realPathState(abs: string, wd: WorkDir = workDir()): Promise<{ real: string; ok: boolean }> {
+	const p = slash(String(abs ?? ""));
+	if (!p) return { real: p, ok: true };
+	if (!wd.remote) return { real: resolveRealPath(p), ok: true }; // 로컬은 기존대로 매번 realpathSync — 항상 확인됨
+	try {
+		const r = await nbRun(`realpath -e -- ${shq(p)} 2>/dev/null || realpath -- ${shq(p)}`, wd.home || "/");
+		const out = r.code === 0 ? slash(r.out.trim()) : "";
+		if (out) return { real: out, ok: true }; // 매번 묻는다 (캐시 없음) — 세션 안 심볼릭 링크 재지정도 바로 반영
+		if (!realWarned) {
+			realWarned = true;
+			console.error(`[guard] 노트북 실경로를 확인할 수 없어 논리 경로로만 봅니다 (같은 안내는 한 번만): 조회 실패 (${p})`);
+		}
+		return { real: p, ok: false }; // 실경로 미확인 — 허용 목록·세션 허용으로 인정하지 않음
+	} catch (e) {
+		if (!realWarned) {
+			realWarned = true;
+			console.error(`[guard] 노트북 실경로를 확인할 수 없어 논리 경로로만 봅니다 (같은 안내는 한 번만): ${(e as Error).message}`);
+		}
+		return { real: p, ok: false }; // 실경로 미확인 — 허용 목록·세션 허용으로 인정하지 않음
+	}
+}
+/** 실경로만 필요할 때 (조회 실패 시에는 논리 경로가 그대로 돌아온다). 확인 여부가 필요하면 realPathState 를 쓰라 */
+export const realPathOf = async (abs: string, wd: WorkDir = workDir()): Promise<string> => (await realPathState(abs, wd)).real;
+/** 존재하면 실경로, 없으면 존재하는 가장 깊은 상위 폴더의 실경로에 남은 경로를 붙여 돌려준다 (실패하면 그대로) */
+export function resolveRealPath(p: string): string {
+	const orig = slash(String(p ?? ""));
+	try {
+		if (existsSync(orig)) return slash(realpathSync(orig));
+		let up = orig;
+		const rest: string[] = [];
+		while (up !== "/" && !existsSync(up)) {
+			rest.unshift(posix.basename(up));
+			up = posix.dirname(up);
+		}
+		return slash(posix.join(realpathSync(up), ...rest));
+	} catch {
+		return orig;
+	}
+}
+/** guard_write_allow + PI_WRITE_ALLOW 허용 폴더들 (실행하는 곳의 절대 경로와 실경로 본을 함께. 원격은 노트북에서 realpath 를 묻는다) */
+export async function writeAllowRoots(list: unknown, wd: WorkDir = workDir()): Promise<string[]> {
+	const given = [...(Array.isArray(list) ? (list as unknown[]) : []), ...(process.env.PI_WRITE_ALLOW || "").split(delimiter)];
+	const out: string[] = [];
+	for (const p of given) {
+		if (typeof p !== "string" || !p.trim()) continue;
+		const a = absPath(p, wd, wd.remote ? wd.home || "/home/jovyan" : slash(homedir()));
+		if (!out.includes(a)) out.push(a);
+		const r = await realPathOf(a, wd);
+		if (r !== a && !out.includes(r)) out.push(r);
+	}
+	return out;
+}
+/** 허용 목록에 있는지 (abs·realAbs 둘 다 허용일 때만 true 가 되도록 바깥에서 두 번 부름) */
+export const isWriteAllowed = (abs: string, roots: string[]): boolean => !!roots.length && roots.some((r) => inside(abs, r));
+/** 세션 단위 허용 (창에서 '항상 허용'을 고른 파일·폴더). session_start(non-reload) 에서 비운다 */
+export const sessionAllowFiles = new Set<string>();
+export const sessionAllowDirs = new Set<string>();
+/** 너무 넓은 폴더가 '이 폴더 항상 허용'이 되면 안 된다 (홈·루트·작업 폴더의 상위 등): true 면 선택지 숨김 */
+export function isBroadDir(dir: string, wd: WorkDir): boolean {
+	const d = slash(String(dir ?? "")).toLowerCase();
+	const home = slash(wd.remote ? wd.home || "/home/jovyan" : homedir()).toLowerCase();
+	if (!d || d === "/" || d === "/home" || d === home || d === slash(dirname(slash(wd.cwd))).toLowerCase()) return true;
+	if (["/tmp", "/etc", "/usr", "/var", "/data", "/opt", "/srv", "/mnt", "/root", "/boot", "/run"].includes(d) || /^[a-z]:\/?$/.test(d)) return true;
+	return inside(slash(wd.cwd).toLowerCase(), d); // 작업 폴더를 감싸는 모든 상위 폴더
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // 읽기 전용 폴더 (guard_readonly): 운영 소스처럼 사람이 정한 절차로만 바꾸는 폴더. 지침에만 적으면 모델이 지나치므로 실행 전에 묻는다.
 // 묻는 것: 그 안의 파일 쓰기·고치기(write·edit), 그 안으로 리다이렉트·복사·이동·sed -i 등, 그 폴더의 git 저장소를 바꾸는 명령,
@@ -496,10 +572,16 @@ function writeTargets(name: string, args: string[]): string[] {
 	return [];
 }
 
-/** bash 명령이 읽기 전용 폴더를 바꿀 수 있으면 그 이유, 아니면 null. cd 로 옮겨 간 폴더를 기준으로 상대 경로를 푼다 */
-export function readonlyRisk(command: string, roots: string[], wd: WorkDir, depth = 0): string | null {
+/** bash 명령이 읽기 전용 폴더를 바꿀 수 있으면 그 이유, 아니면 null. cd 로 옮겨 간 폴더를 기준으로 상대 경로를 푼다.
+ *  P0-2 이중 검사: 논리 경로가 안 걸려도 실경로(원격은 노트북 실경로)가 읽기 전용 폴더 안에 걸리면 막는다 */
+export async function readonlyRisk(command: string, roots: string[], wd: WorkDir, depth = 0): Promise<string | null> {
 	if (!roots.length) return null;
-	const ro = (p: string) => roots.find((r) => inside(p, r)) || null;
+	const ro = async (p: string) => {
+		const hit = roots.find((r) => inside(p, r));
+		if (hit) return hit;
+		const real = await realPathOf(p, wd); // 논리 경로는 안 걸렸을 때만 실경로를 묻는다
+		return real === p ? null : roots.find((r) => inside(real, r)) || null;
+	};
 	let parsed: ReturnType<typeof parseShell>;
 	try {
 		parsed = parseShell(command);
@@ -507,11 +589,13 @@ export function readonlyRisk(command: string, roots: string[], wd: WorkDir, dept
 		return null;
 	}
 	let cwd = wd.cwd;
+	// 이유에는 논리 경로와 다른 실경로도 남긴다 (왜 막혔는지 사용자가 볼 수 있게)
+	const tag = async (p: string) => { const r = await realPathOf(p, wd); return r === p ? "" : ` → 실경로 ${r}`; };
 	for (const pl of parsed.pipelines)
 		for (const cmd of pl) {
 			for (const r of cmd.redirects) {
 				const a = absPath(r, wd, cwd);
-				if (ro(a)) return `읽기 전용 폴더에 쓰기 (> ${a})`;
+				if (await ro(a)) return `읽기 전용 폴더에 쓰기 (> ${a}${await tag(a)})`;
 			}
 			const { rest } = strip(cmd.words);
 			if (!rest.length) continue;
@@ -524,17 +608,17 @@ export function readonlyRisk(command: string, roots: string[], wd: WorkDir, dept
 			}
 			for (const t of writeTargets(name, args)) {
 				const a = absPath(t, wd, cwd);
-				if (ro(a)) return `읽기 전용 폴더에 쓰기 (${name} ${a})`;
+				if (await ro(a)) return `읽기 전용 폴더에 쓰기 (${name} ${a}${await tag(a)})`;
 			}
 			// find 시작 폴더가 읽기 전용이고 -exec·-delete 로 바꾸는 것 ('find ~/work/app-prod -name x -exec sed -i … {} +')
 			if (name === "find" && args.some((a) => /^-(delete|exec|execdir|ok|okdir)$/.test(a))) {
 				const starts = args.slice(0, Math.max(0, args.findIndex((a) => /^[-(!]/.test(a)))) || [];
-				const hit = (starts.length ? starts : ["."]).map((s) => absPath(s, wd, cwd)).find((a) => ro(a));
+				const hit = await (async () => { for (const s of (starts.length ? starts : ["."]).map((s) => absPath(s, wd, cwd))) if (await ro(s)) return s; return null; })();
 				if (hit) return `읽기 전용 폴더에서 find 로 바꾸기 (${hit})`;
 			}
 			// xargs 로 넘긴 파일을 바꾸는 명령: 앞 명령이 읽기 전용 폴더의 파일을 고르면 ('grep -l x ~/work/app-prod/*.py | xargs sed -i …')
 			if (cmd.words.some((w) => base(w) === "xargs") && XARGS_WRITERS.has(name) && (name !== "sed" && name !== "perl" || args.some((a) => /^--in-place|^-[^-]*i/.test(a)))) {
-				const hit = pl.flatMap((s) => s.words.slice(1)).filter((w) => /[/~]/.test(w)).map((w) => absPath(w, wd, cwd)).find((a) => ro(a));
+				const hit = await (async () => { for (const w of pl.flatMap((s) => s.words.slice(1)).filter((x) => /[/~]/.test(x)).map((x) => absPath(x, wd, cwd))) if (await ro(w)) return w; return null; })();
 				if (hit) return `읽기 전용 폴더의 파일을 xargs 로 바꾸기 (${name}: ${hit})`;
 			}
 			if (name === "git") {
@@ -546,19 +630,19 @@ export function readonlyRisk(command: string, roots: string[], wd: WorkDir, dept
 						dir = absPath(args[k + 1], wd, dir);
 						k += 2;
 					} else if (m) {
-						if (ro(absPath(m[2], wd, dir))) dir = absPath(m[2], wd, dir);
+						if (await ro(absPath(m[2], wd, dir))) dir = absPath(m[2], wd, dir);
 						k++;
 					} else if (/^--(git-dir|work-tree)$/.test(args[k]) && args[k + 1]) {
-						if (ro(absPath(args[k + 1], wd, dir))) dir = absPath(args[k + 1], wd, dir);
+						if (await ro(absPath(args[k + 1], wd, dir))) dir = absPath(args[k + 1], wd, dir);
 						k += 2;
 					} else k += /^-c$|^--namespace$/.test(args[k]) ? 2 : 1;
 				}
-				if (ro(dir) && !gitLook(args[k], args.slice(k + 1))) return `읽기 전용 폴더의 git 저장소 바꾸기 (git ${args[k] || ""}: ${dir})`;
+				if ((await ro(dir)) && !gitLook(args[k], args.slice(k + 1))) return `읽기 전용 폴더의 git 저장소 바꾸기 (git ${args[k] || ""}: ${dir})`;
 				// git clone·init·worktree add 로 읽기 전용 폴더 안에 만들기
 				if (/^(clone|init|worktree)$/.test(args[k] || "")) {
 					const pos = args.slice(k + 1).filter((a) => !a.startsWith("-"));
 					const target = args[k] === "worktree" ? (pos[0] === "add" ? pos[1] : undefined) : args[k] === "clone" ? pos[1] : pos[0];
-					if (target && ro(absPath(target, wd, dir))) return `읽기 전용 폴더에 git ${args[k]} (${absPath(target, wd, dir)})`;
+					if (target && (await ro(absPath(target, wd, dir)))) return `읽기 전용 폴더에 git ${args[k]} (${absPath(target, wd, dir)})`;
 				}
 				continue;
 			}
@@ -566,29 +650,29 @@ export function readonlyRisk(command: string, roots: string[], wd: WorkDir, dept
 			if (name === "make") {
 				const i = args.findIndex((a) => a === "-C" || a.startsWith("--directory"));
 				const d = i < 0 ? null : args[i].includes("=") ? args[i].split("=")[1] : args[i + 1];
-				const hit = d ? ro(absPath(d, wd, cwd)) : null;
+				const hit = d ? await ro(absPath(d, wd, cwd)) : null;
 				if (hit) return `읽기 전용 폴더(${hit}) 안에서 실행 (make -C)`;
 			}
 			if (SHELLS.has(name) && depth < 3) {
 				const c = args.findIndex((a) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
 				if (c >= 0 && c + 1 < args.length) {
-					const r = readonlyRisk(args[c + 1], roots, { ...wd, cwd }, depth + 1);
+					const r = await readonlyRisk(args[c + 1], roots, { ...wd, cwd }, depth + 1);
 					if (r) return r;
 					continue;
 				}
 			}
-			const here = ro(cwd);
+			const here = await ro(cwd);
 			if (here && !lookOnly(name, args)) return `읽기 전용 폴더(${here}) 안에서 실행 (${name})`;
 		}
 	// $(...)·`...` 안의 명령과 셸로 넘기는 heredoc 본문도 같은 규칙으로 (cd 로 옮겨 간 곳 기준). 파이썬 코드 안의 쓰기는 보지 않음 (README 6장)
 	if (depth < 3) {
 		for (const n of parsed.nested) {
-			const r = readonlyRisk(n, roots, { ...wd, cwd }, depth + 1);
+			const r = await readonlyRisk(n, roots, { ...wd, cwd }, depth + 1);
 			if (r) return r;
 		}
 		for (const h of parsed.heredocs)
 			if (SHELLS.has(base(strip(h.words).rest[0] || ""))) {
-				const r = readonlyRisk(h.body, roots, { ...wd, cwd }, depth + 1);
+				const r = await readonlyRisk(h.body, roots, { ...wd, cwd }, depth + 1);
 				if (r) return r;
 			}
 	}
@@ -621,8 +705,9 @@ export function protectedPath(abs: string, wd: WorkDir): string | null {
 	return null;
 }
 
-/** bash 명령이 보호 경로에 쓰면 그 까닭, 아니면 null (리다이렉트, cp·mv·tee·rm·sed -i 등의 대상. cd 를 따라 상대 경로를 풂) */
-export function protectedRisk(command: string, wd: WorkDir, depth = 0): string | null {
+/** bash 명령이 보호 경로에 쓰면 그 까닭, 아니면 null (리다이렉트, cp·mv·tee·rm·sed -i 등의 대상. cd 를 따라 상대 경로를 풂).
+ *  P0-2 이중 검사: 논리 경로와 실경로(원격은 노트북 실경로) 중 걸리는 쪽으로 이유를 돌려준다 */
+export async function protectedRisk(command: string, wd: WorkDir, depth = 0): Promise<string | null> {
 	let parsed: ReturnType<typeof parseShell>;
 	try {
 		parsed = parseShell(command);
@@ -630,15 +715,20 @@ export function protectedRisk(command: string, wd: WorkDir, depth = 0): string |
 		return null;
 	}
 	let cwd = wd.cwd;
-	const hit = (t: string, how: string) => {
+	const hit = async (t: string, how: string) => {
 		const a = absPath(t, wd, cwd);
-		const why = protectedPath(a, wd);
-		return why ? `보호 경로: ${why} (${how} ${a})` : null;
+		if (protectedPath(a, wd)) return `보호 경로: ${protectedPath(a, wd)} (${how} ${a})`;
+		const real = await realPathOf(a, wd); // 논리 경로가 안 걸렸을 때만 실경로를 묻는다
+		if (real !== a) {
+			const w = protectedPath(real, wd);
+			if (w) return `보호 경로: ${w} (${how} ${a} → 실경로 ${real})`;
+		}
+		return null;
 	};
 	for (const pl of parsed.pipelines)
 		for (const cmd of pl) {
 			for (const r of cmd.redirects) {
-				const w = hit(r, ">");
+				const w = await hit(r, ">");
 				if (w) return w;
 			}
 			const { rest } = strip(cmd.words);
@@ -651,25 +741,25 @@ export function protectedRisk(command: string, wd: WorkDir, depth = 0): string |
 				continue;
 			}
 			for (const t of writeTargets(name, args)) {
-				const w = hit(t, name);
+				const w = await hit(t, name);
 				if (w) return w;
 			}
 			if (SHELLS.has(name) && depth < 3) {
 				const c = args.findIndex((a) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
 				if (c >= 0 && c + 1 < args.length) {
-					const r = protectedRisk(args[c + 1], { ...wd, cwd }, depth + 1);
+					const r = await protectedRisk(args[c + 1], { ...wd, cwd }, depth + 1);
 					if (r) return r;
 				}
 			}
 		}
 	if (depth < 3) {
 		for (const n of parsed.nested) {
-			const r = protectedRisk(n, { ...wd, cwd }, depth + 1);
+			const r = await protectedRisk(n, { ...wd, cwd }, depth + 1);
 			if (r) return r;
 		}
 		for (const h of parsed.heredocs)
 			if (SHELLS.has(base(strip(h.words).rest[0] || ""))) {
-				const r = protectedRisk(h.body, { ...wd, cwd }, depth + 1);
+				const r = await protectedRisk(h.body, { ...wd, cwd }, depth + 1);
 				if (r) return r;
 			}
 	}
@@ -762,7 +852,38 @@ const readScript = (wd: WorkDir) => async (abs: string): Promise<string | null> 
 	return st.isFile() && st.size <= 256 * 1024 ? readFileSync(abs, "utf8") : null;
 };
 
+/** 작업 폴더 밖 쓰기 확인: 대화형에서는 '이번만/이 파일 항상(세션)/이 폴더 항상(세션)/거부' 를 고르게 한다.
+ *  광역 폴더(홈·루트·작업 폴더의 상위 등)에서는 '이 폴더 항상 허용' 을 숨긴다 (세션 허용 과허용 방지) */
+async function askOutsideWrite(pi: any, ctx: any, what: string, why: string, path: string, realAbs: string): Promise<boolean> {
+	if (!(ctx.ui as any)?.select) return !!(await ctx.ui.confirm("확인이 필요한 작업", `${what.slice(0, 1200)}\n\n이유: ${why}\n실행할까요?`));
+	const wd = workDir();
+	const abs = absPath(path, wd);
+	const dir = dirname(abs), realDir = dirname(realAbs);
+	const broad = isBroadDir(dir, wd) || isBroadDir(realDir, wd); // 넓은 폴더는 폴더 단위 세션 허용을 못 함
+	const OPT_ONCE = "a) 이번만 허용";
+	const OPT_FILE = "b) 이 파일 항상 허용 (이번 세션)";
+	const OPT_DIR = "c) 이 폴더 항상 허용 (이번 세션)";
+	const OPT_NO = "d) 거부";
+	const opts = [OPT_ONCE, OPT_FILE, ...(broad ? [] : [OPT_DIR]), OPT_NO];
+	const pick = await (ctx.ui as any).select(`${what.slice(0, 1200)}\n\n이유: ${why}\n어떻게 할까요?`, opts);
+	if (pick === OPT_FILE) {
+		sessionAllowFiles.add(abs);
+		if (realAbs !== abs) sessionAllowFiles.add(realAbs);
+	} else if (pick === OPT_DIR) {
+		sessionAllowDirs.add(dir);
+		if (realDir !== dir) sessionAllowDirs.add(realDir);
+	}
+	return !!pick && pick !== OPT_NO;
+}
+
 export default function (pi: ExtensionAPI) {
+	// 세션이 새로 시작되면(재로드는 아님) 세션 단위 허용을 잊는다 (실경로 캐시는 없애 매번 새로 물음)
+	pi.on("session_start", (ev: any) => {
+		if (ev?.reason !== "reload") {
+			sessionAllowFiles.clear();
+			sessionAllowDirs.clear();
+		}
+	});
 	pi.on("tool_call", async (event: any, ctx: any) => {
 		const cfg = settings();
 		if (cfg.guard === false) return;
@@ -771,35 +892,45 @@ export default function (pi: ExtensionAPI) {
 		const roots = readonlyRoots(cfg.guard_readonly, wd);
 		let what = "";
 		let why: string | null = null;
+		let outsideWrite = false; // write/edit 가 작업 폴더 밖이라 막힌 것 (세션 허용을 물 수 있는 경우만)
+		let realAbs = "", realOk = true; // write/edit 대상의 실경로와 확인 여부 (미확인이면 허용 목록·세션 허용으로 인정하지 않음)
 		if (event.toolName === "bash") {
 			what = String(input.command || "");
 			why = checkCommand(what, cfg);
-			// guard_allow 는 단순 명령마다: 명령 글 전체가 맞는다고 건너뛰면 'git push origin feature/x && cp a ~/work/app-prod/' 의 cp 를 놓침 (릴리스 전 검토)
+			// P0-2: 보호·읽기전용 검사는 guard_allow 통과 여부와 관계없이 항상 본다 (guard_allow 가 보호/읽기전용 경로를 우회하던 구멍 차단). 스크립트 안의 명령은 guard_allow 로 허용한 명령이면 보지 않는다
+			if (!why && cfg.guard_protected !== false) why = await protectedRisk(what, wd);
+			if (!why) why = await readonlyRisk(what, roots, wd);
 			if (!why && !allAllowed(what, regexps(cfg.guard_allow))) {
-				if (cfg.guard_protected !== false) why = protectedRisk(what, wd);
-				if (!why) why = readonlyRisk(what, roots, wd);
-				if (!why) {
-					try {
-						why = await scriptRisk(what, wd, readScript(wd));
-					} catch {}
-				}
+				try {
+					why = await scriptRisk(what, wd, readScript(wd));
+				} catch {}
 			}
 		} else if ((event.toolName === "write" || event.toolName === "edit") && typeof input.path === "string") {
 			const verb = event.toolName === "write" ? "파일 쓰기" : "파일 고치기";
 			const abs = absPath(input.path, wd);
-			const root = roots.find((r) => inside(abs, r));
-			const prot = cfg.guard_protected !== false ? protectedPath(abs, wd) : null;
+			// P0-2: 논리/실경로 이중 검사는 로컬뿐 아니라 원격(노트북)에서도 한다 — 원격은 노트북에서 realpath 를 묻는다. 조회 실패 시 ok=false (실경로 미확인)
+			const rp = await realPathState(abs, wd); // 신규 파일은 존재하는 가장 깊은 상위 폴더의 실경로로 구함
+			realAbs = rp.real;
+			realOk = rp.ok;
+			// 허용 목록은 두 경로가 모두 들어 있을 때만 면제 (abs && realAbs 평가 실수 금지). 실경로 미확인(조회 실패)은 확인된 셈 치지 않아 허용으로 인정하지 않는다 — 링크가 보호·외부를 가리켜도 relay 장애 중 우회되지 않음
+			const allow = await writeAllowRoots(cfg.guard_write_allow, wd);
+			const sess = [...sessionAllowFiles, ...sessionAllowDirs];
+			const writeOk = realOk && ((isWriteAllowed(abs, allow) && isWriteAllowed(realAbs, allow)) || (isWriteAllowed(abs, sess) && isWriteAllowed(realAbs, sess)));
+			// 1) 보호 경로 (논리·실경로 어느 쪽이든. 미확인일 때는 논리 경로로 계속 본다) → 2) 읽기 전용 → 3) 허용 목록이면 면제 → 4) 작업 폴더 밖 확인
+			const prot = cfg.guard_protected !== false ? protectedPath(abs, wd) || (realOk ? protectedPath(realAbs, wd) : null) : null;
+			const root = roots.find((r) => inside(abs, r) || (realOk && inside(realAbs, r)));
 			if (prot) {
 				what = `${verb}: ${abs}`;
 				why = `보호 경로: ${prot}`;
 			} else if (root) {
 				what = `${verb}: ${abs}`;
 				why = `읽기 전용 폴더(${root})의 파일 (guard_readonly)`;
-			} else if (cfg.guard_outside_writes !== false) {
-				const out = outsidePath(input.path, wd);
+			} else if (!writeOk && cfg.guard_outside_writes !== false) {
+				const out = outsidePath(input.path, wd) || (realOk && realAbs !== abs ? outsidePath(realAbs, { ...wd, cwd: await realPathOf(wd.cwd, wd) }) : null);
 				if (out) {
 					what = `${verb}: ${out}`;
 					why = `작업 폴더(${wd.cwd}) 밖의 파일`;
+					outsideWrite = true;
 				}
 			}
 		}
@@ -818,7 +949,9 @@ export default function (pi: ExtensionAPI) {
 					"사용자에게 직접 실행을 부탁하거나 다른 방법을 쓰세요. 이 확인을 끄거나 피하는 방법(설정 바꾸기, 스크립트로 돌리기 등)은 쓰지 마세요.",
 			};
 		}
-		const ok = await ctx.ui.confirm("확인이 필요한 작업", `${what.slice(0, 1200)}\n\n이유: ${why}\n실행할까요?`);
+		const ok = outsideWrite
+			? await askOutsideWrite(pi, ctx, what, why, input.path, realAbs)
+			: await ctx.ui.confirm("확인이 필요한 작업", `${what.slice(0, 1200)}\n\n이유: ${why}\n실행할까요?`);
 		if (ok) return;
 		return {
 			block: true,

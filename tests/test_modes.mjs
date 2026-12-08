@@ -581,13 +581,15 @@ check("요청이 끝났는데 지금 작업이 다 끝나지 않았으면 그 �
 await on.agent_start[0]({}, ctx);
 check("다음 요청이 시작되면 지움", doing().stopped === null && !widgets.at(-1).v[0].includes("요청 끝"), widgets.at(-1));
 // 목록을 고치지 않고 작업이 이어지면 결과에 안내 (2026-11-02 실사용 시험: 처음에 만들고 끝에만 [x])
-const tr2 = async (toolName) => (await on.tool_result[0]({ toolName, input: {}, content: [{ type: "text", text: "결과" }], isError: false }, ctx))?.content?.at(-1)?.text;
+const tr2 = async (toolName, input = {}) => (await on.tool_result[0]({ toolName, input, content: [{ type: "text", text: "결과" }], isError: false }, ctx))?.content?.at(-1)?.text;
+const WCMD = { command: "touch a" }; // 쓰기처럼 보이게 하는 명령 (P0-3: 읽기 도구는 세지 않음)
 const seen = [];
-for (let i = 1; i <= m.TODO_NUDGE_AGAIN + 1; i++) seen.push(await tr2(i % 2 ? "bash" : "read"));
+for (let i = 1; i <= m.TODO_NUDGE_AT; i++) seen.push(await tr2("bash", WCMD)); // 쓰기 임계(nudge_at)까지
+for (let i = 1; i <= 5; i++) seen.push(await tr2("read")); // 읽기는 카운트·nudge 없음 (설계 수용기준 2)
 await tools.todo.execute("t2b", { text: "- [x] 데이터 확인\n- [~] 학습\n  - [~] 피처\n  - [ ] 학습 돌리기" }, undefined, undefined, ctx);
-const afterTodo = [await tr2("bash"), await tr2("todo")];
-check(`목록을 고친 뒤 도구 ${m.TODO_NUDGE_AT}번째·${m.TODO_NUDGE_AGAIN}번째 결과에 안내 (지금 하는 중 단계와 함께), 목록을 고치면 다시 셈, todo 결과에는 붙이지 않음`,
-	seen.filter(Boolean).length === 2 && seen[m.TODO_NUDGE_AT - 1]?.includes("todo 로 목록 전체를 고쳐") && seen[m.TODO_NUDGE_AGAIN - 1]?.includes("todo 로 목록 전체를 고쳐")
+const afterTodo = [await tr2("bash", WCMD), await tr2("todo")];
+check(`목록을 고친 뒤 쓰기 ${m.TODO_NUDGE_AT}회째에만 안내 (읽기 5회·todo 결과에는 0회), 목록을 고치면 다시 셈`,
+	seen.filter(Boolean).length === 1 && seen[m.TODO_NUDGE_AT - 1]?.includes("todo 로 목록 전체를 고쳐") && seen.slice(m.TODO_NUDGE_AT).every((x) => x === undefined)
 	&& afterTodo.every((x) => x === undefined), [seen, afterTodo]);
 // 쉬던 작업으로 돌아가기 (/todo 이어서 N): 지금 작업은 쉬는 중으로, 모델에게 그 작업의 단계를 보냄
 const nSent0 = sent.length;
@@ -724,7 +726,7 @@ check("진행 요청: 할 일 목록은 pi 가 계획의 단계로 이미 만들
 	sent.at(-1).text.includes("할 일 목록은 pi 가 이 계획의 단계로 이미 만들었습니다") && sent.at(-1).text.includes("같은 8개 단계를 같은 차례로"), sent.at(-1).text);
 // 계획 진행 중에 모델이 제 글로 쓴 목록을 todo 로 보냄 (2026-11-04 실제 Copilot: 계획 목록이 새 목록으로 바뀜)
 const nudges = [];
-for (let i = 1; i <= m.TODO_NUDGE_AT; i++) nudges.push(await tr2("bash"));
+for (let i = 1; i <= m.TODO_NUDGE_AT; i++) nudges.push(await tr2("bash", { command: "touch a" }));
 check(`계획 진행 중에도 목록을 고치지 않고 도구 ${m.TODO_NUDGE_AT}번째 결과에 안내 (계획의 8개 단계를 같은 차례로, 또는 [N단계 완료])`,
 	nudges.filter(Boolean).length === 1 && nudges.at(-1)?.includes("todo 로 계획의 8개 단계를 같은 차례로") && nudges.at(-1).includes("[N단계 완료]"), nudges);
 await on.message_end[0]({ message: { role: "assistant", content: "[1단계 완료]" } }, ctx);
@@ -1126,6 +1128,39 @@ rmSync(TW, { recursive: true, force: true });
 	b = await m.editBoardHere((x) => void (x.tasks[0].state = "paused"), 2000, wdNb);
 	const again = JSON.parse(nbFiles.get(BJ));
 	check("노트북 작업판 고치기: 고칠 때마다 다시 읽음 (다른 키트가 더한 작업이 남음)", b.tasks.length === 2 && again.tasks.length === 2 && again.tasks[0].state === "paused" && again.tasks[1].id === "other", again.tasks.map((t) => [t.no, t.state]));
+	// P2-1: 원격 보관(board-archive.json)이 손상돼도 원본을 .bad-<시각> 으로 남기고, 남기지 못하면(선 끊김) 덮어쓰지 않음
+	{
+		const BA = "/home/jovyan/.pi/agent/todo/board-archive.json";
+		const movedT = [{ id: "t9", no: 9, title: "작업", state: "done", items: [], started: 1, ended: 2 }];
+		nbFiles.set(BA, "{깨진 보관");
+		await m.writeArchive(movedT, wdNb);
+		const bad = [...nbFiles.keys()].find((k) => k.startsWith(`${BA}.bad-`));
+		const arch = JSON.parse(nbFiles.get(BA));
+		check("원격 보관 손상: 원본을 .bad-<시각> 으로 남기고 빈 목록에서 새 보관을 씀 (덮어쓰기 유실 없음)",
+			!!bad && nbFiles.get(bad) === "{깨진 보관" && arch.v === 2 && arch.tasks.map((t) => t.id).join() === "t9", [bad, arch.tasks?.map((t) => t.id)]);
+		nbFiles.set(BA, "{깨진 보관");
+		const prevRun = mock.runHere;
+		mock.runHere = async () => ({ code: 1, out: "탭이 끊김" });
+		let errArc = "";
+		try { await m.writeArchive(movedT, wdNb); } catch (e) { errArc = e.message; }
+		mock.runHere = prevRun;
+		check("원격 보관 손상 + 보존 실패: 기존 보관을 덮어쓰지 않고 오류를 올림", errArc.includes("보관 파일을 남기지 못했습니다") && nbFiles.get(BA) === "{깨진 보관", [errArc.slice(0, 60), nbFiles.get(BA)]);
+		nbFiles.delete(BA);
+	}
+	// P2-1: 교체 순서 — board-archive.json 을 맨 먼저 넣는다 (마지막 board 교체가 실패해도 board 에서 지운 작업이 아카이브에 있어 유실되지 않음)
+	{
+		const BA2 = "/home/jovyan/.pi/agent/todo/board-archive.json";
+		const upJson = [];
+		const prevW = mock.writeTarget;
+		mock.writeTarget = async (t, d) => { if (t.abs.includes(".pi-upload-")) upJson.push(JSON.parse(d.toString("utf8"))); return prevW(t, d); };
+		nbFiles.delete(BA2);
+		await m.saveBoardHere({ v: 2, next: 11, updated: 0, tasks: [{ id: "t10", no: 10, title: "오래된 작업", state: "done", items: [], started: 1, ended: 2, autoPruned: true }] }, 6000, wdNb);
+		const keys = Object.keys(upJson[0] || {});
+		check("원격 교체 순서: board-archive.json 을 맨 먼저 넣어 board.json 보다 먼저 교체됨 (board 실패해도 이관 작업이 남음)",
+			keys[0] === "board-archive.json" && nbFiles.get(BA2)?.includes("t10") && !JSON.parse(nbFiles.get(BJ)).tasks.some((x) => x.id === "t10"), keys);
+		mock.writeTarget = prevW;
+		nbFiles.delete(BA2);
+	}
 	nbFiles.set(BJ, "{깨진");
 	b = await m.editBoardHere(() => {}, 3000, wdNb);
 	check("깨진 노트북 작업판은 옆에 두고(board.json.bad-…) 새로 시작", nbFiles.get(`${BJ}.bad-3000`) === "{깨진" && b.tasks.length === 0, [...nbFiles.keys()]);
@@ -1461,7 +1496,7 @@ rmSync(TW, { recursive: true, force: true });
 		res.content[0].text.includes("올리지 않기로 했습니다") && board().tasks.filter((t) => t.state !== "done" && t.state !== "dropped").length === before + 1, res.content[0].text);
 	// 하던 작업은 놓지 않고 (지금 작업 그대로), 그 요청 동안 목록 재촉(도구 결과 안내·요청 끝 되돌림)이 없음
 	const nudgesAfterSkip = [];
-	for (let i = 0; i < 9; i++) nudgesAfterSkip.push(await tr2("bash"));
+	for (let i = 0; i < 9; i++) nudgesAfterSkip.push(await tr2("bash", { command: "touch a" }));
 	check("todo_confirm: 등록하지 않음 뒤에도 지금 작업은 그대로, 그 요청 동안 목록 재촉 없음",
 		doing()?.no === skipCur && nudgesAfterSkip.every((x) => x === undefined) && !globalThis.__piTodoBounce?.(ctx), [skipCur, doing()?.no, nudgesAfterSkip]);
 
@@ -1539,12 +1574,12 @@ rmSync(TW, { recursive: true, force: true });
 	check(`뺀 단계 상한: 작업마다 최근 ${m.REMOVED_MAX}개까지 (오래된 것부터 버림)`,
 		cap.removed?.length === m.REMOVED_MAX && cap.removed[0].text === "빼기5" && cap.removed.at(-1)?.text === "빼기54", [cap.removed?.length, cap.removed?.[0], cap.removed?.at(-1)]);
 
-	// replanTodo: 다듬은 계획에서 빠진 끝난 단계 -> dropped
+	// replanTodo: 다듬은 계획에서 빠진 끝난 단계 -> planHistory (P2-2: removed 와 분리)
 	const rp0 = m.planTodo(["계획1", "계획2", "계획3"], 1000, meta);
 	m.stepDone(rp0, 1, 2000);
 	const rp1 = m.replanTodo(rp0, ["계획2", "계획3", "계획4"], 3000, meta);
-	check("replanTodo: 다듬은 계획에서 빠진 끝난 단계는 dropped 로 기록",
-		rp1.removed?.length === 1 && rp1.removed[0].text === "계획1" && rp1.removed[0].why === "dropped" && rp1.removed[0].ended === 2000, rp1.removed);
+	check("replanTodo: 다듬은 계획에서 빠진 끝난 단계는 planHistory 에 기록 (removed 아님)",
+		rp1.planHistory?.length === 1 && rp1.planHistory[0].dropped[0].text === "계획1" && rp1.planHistory[0].dropped[0].why === "dropped" && rp1.planHistory[0].dropped[0].ended === 2000 && !rp1.removed?.length, [rp1.removed, rp1.planHistory]);
 
 	// todo 도구 수준 (가짜 pi)
 	const TR = mkdtempSync(join(tmpdir(), "modes-rm-"));

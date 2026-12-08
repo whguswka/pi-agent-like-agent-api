@@ -1,10 +1,16 @@
 // bin/pi 의 파이프/stdin 처리 시험. 실제 node 대신 가짜 node(PI_NODE)를 써 stdin 만 기록한다.
 // 사용법: node tests/test_stdin_pipe.mjs
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, chmodSync, readFileSync, rmSync, mkdirSync, cpSync } from "node:fs";
+import { mkdtempSync, writeFileSync, chmodSync, readFileSync, rmSync, mkdirSync, cpSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+if (process.platform === "win32") {
+	console.log("SKIP 이 시험은 Linux 전용 (가짜 node 셸 스크립트)");
+	console.log("RESULT: PASS");
+	process.exit(0);
+}
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const tmp = mkdtempSync(join(tmpdir(), "pi-stdin-"));
@@ -55,6 +61,53 @@ writeFileSync(
 chmodSync(fakeNodePy, 0o755);
 chmodSync(fakeNode, 0o755);
 
+// bin/pi 가 stdin 판정(parseArgs)을 하는지: find-node.sh 의 pi_node_ok(Node>=22.19) 이고
+// bin/pi 가 쓰는 probe 가 이 node 에서 chunk 를 import 해 parseArgs 를 성공할 때만 참.
+// 가짜 node 는 PATH 의 node 로 chunk 를 import 하므로, 여기서는 실행 중인 node 를 probe 한다.
+const nodeVer = (process.versions.node || "").split(".").map(Number);
+const node_ge_2219 = nodeVer[0] > 22 || (nodeVer[0] === 22 && nodeVer[1] >= 19);
+const chunkFile = (() => {
+	const dir = join(ROOT, "..", "runtime", "dist", "bundle", "chunks");
+	try {
+		for (const f of readdirSync(dir).sort()) {
+			if (!f.startsWith("chunk-") || !f.endsWith(".js")) continue;
+			if (readFileSync(join(dir, f), "utf8").includes("function parseArgs")) return join(dir, f);
+		}
+		return "";
+	} catch {
+		return "";
+	}
+})();
+function probeArgs(nodeBin, chunk, args) {
+	const r = spawnSync(
+		nodeBin,
+		[
+			"--input-type=module",
+			"-e",
+			'import { pathToFileURL } from "url"; const file = process.argv[1]; const args = process.argv.slice(2); try { const m = await import(pathToFileURL(file).href); const r = m.parseArgs(args); console.log(`${r.mode||""}\t${r.print?1:0}`); } catch(e) { console.error(e.message||e); process.exit(1); }',
+			"--",
+			chunk,
+			...args,
+		],
+		{ timeout: 5000, stdio: "pipe" },
+	);
+	return r.status === 0 && /^\S*\t[01]$/m.test(r.stdout?.toString() || "");
+}
+const featureEnabled = !!chunkFile && probeArgs(process.execPath, chunkFile, ["-p", "hi"]);
+// 건너뛰는 것은 '판정이 안 되기로 약속된' Node(22.19 미만)에서 probe 도 실패할 때만 (2026-11-30 리뷰).
+// 22.19 이상인데 probe 가 실패하면(pi 를 올리다 parseArgs 가 바뀌는 등) 건너뛰지 않고 그대로 시험해 실패로 드러낸다.
+const skipFeature = !featureEnabled && !node_ge_2219;
+const featureReason = !chunkFile
+	? "parseArgs chunk 부재"
+	: `host node ${process.versions.node}(22.19 미만) 에서 probe(parseArgs) 실패`;
+// 판정 성공/실패에 따라 기대값(내용·시간·stderr)이 달라지는 경우: 판정이 안 되는 Node 에서는
+// 문서 약속 '그대로 넘김'이라 22.19+ 기대값이 다르고, 그대로 시험하면 진짜 회귀와 구분이 안 돼 SKIP.
+// echo_hello·dev_null·rpc_fifo·model_x_mode_rpc·parse_chunk_missing_pipe 는 두 경로 모두
+// '입력을 그대로 넘김'이라 20.15~22.18 에서도 그대로 시험한다.
+const isFeatureCase = (name) => ["empty_fifo", "late_pipe", "stdin_wait_zero", "json_fifo", "help_as_option_value", "mode_eq_rpc", "system_prompt_mode_rpc_p_hi", "system_prompt_p_hi"].includes(name);
+// 터미널 시험 ⑭⑰: 판정 성공/실패에 따라 stdin 이 /dev/null 인지·아닌지가 달라 20.15~22.18 에서도 SKIP.
+const isTerminalFeatureCase = (name) => ["terminal_system_prompt_p_hi", "terminal_dash_dash_p_hi"].includes(name);
+
 let fails = 0;
 const check = (name, cond, detail = "") => {
 	console.log((cond ? "OK   " : "FAIL ") + name + (cond ? "" : ` -> ${JSON.stringify(detail)}`.slice(0, 700)));
@@ -62,6 +115,10 @@ const check = (name, cond, detail = "") => {
 };
 
 function runCase(name, bashCmd, expectContent, minMs = 0, maxMs = 4000, expectStderrContains = "") {
+	if (skipFeature && isFeatureCase(name)) {
+		console.log(`SKIP ${name}: ${featureReason} -> bin/pi 가 stdin 판정을 안 하고 입력을 그대로 넘김`);
+		return;
+	}
 	const outFile = join(tmp, `${name}.stdin`);
 	const env = {
 		...process.env,
@@ -264,6 +321,10 @@ if (hasScript) {
 			}
 		})();
 		const isDevNull = got === "/dev/null";
+		if (skipFeature && isTerminalFeatureCase(name)) {
+			console.log(`SKIP ${name}: ${featureReason} -> 판정 실패라 '그대로 넘김'`);
+			return;
+		}
 		check(`${name}: stdin /dev/null = ${expectIsDevNull}`, isDevNull === expectIsDevNull, { got, stdout: result.stdout?.toString(), stderr: result.stderr?.toString() });
 	}
 	runTerminal("terminal_system_prompt_p_hi", "--system-prompt -p hi", false);
@@ -277,4 +338,5 @@ if (hasScript) {
 }
 
 rmSync(tmp, { recursive: true, force: true });
+console.log(fails ? `RESULT: FAIL (${fails})` : "RESULT: PASS");
 process.exit(fails ? 1 : 0);
